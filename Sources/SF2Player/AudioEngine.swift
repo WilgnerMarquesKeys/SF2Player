@@ -218,6 +218,21 @@ final class MultiSamplerEngine {
         layers[index].reverb.bypass = clamped < 0.001
     }
 
+    private static let reverbPresets: [AVAudioUnitReverbPreset] = [
+        .smallRoom, .mediumRoom, .largeRoom, .mediumHall, .largeHall, .plate, .cathedral
+    ]
+
+    /// Tipo de reverb da camada (0 = sala pequena ... 4 = hall grande ... 6 = catedral).
+    func setReverbType(_ type: Int, layer index: Int) {
+        guard layers.indices.contains(index) else { return }
+        let presets = MultiSamplerEngine.reverbPresets
+        let safe = max(0, min(presets.count - 1, type))
+        let reverb = layers[index].reverb
+        let mix = reverb.wetDryMix
+        reverb.loadFactoryPreset(presets[safe])
+        reverb.wetDryMix = mix
+    }
+
     func setMasterVolume(_ value: Float) {
         engine.mainMixerNode.outputVolume = max(0, min(1, value))
     }
@@ -225,7 +240,7 @@ final class MultiSamplerEngine {
     /// Ganho extra de 0 a +9 dB aplicado em todas as camadas.
     func setMasterGain(_ decibels: Float) {
         let db = max(0, min(9, decibels))
-                for layer in layers {
+        for layer in layers {
             if #available(macOS 12.0, *) {
                 layer.sampler.overallGain = db
             } else {

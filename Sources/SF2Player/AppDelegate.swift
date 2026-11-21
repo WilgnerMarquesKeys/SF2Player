@@ -50,11 +50,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
         appItem.submenu = appMenu
-        appMenu.addItem(withTitle: "Sobre o SF2Player",
+        appMenu.addItem(withTitle: "Sobre o Céu na Terra",
                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
                         keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "Ocultar SF2Player",
+        appMenu.addItem(withTitle: "Ocultar Céu na Terra",
                         action: #selector(NSApplication.hide(_:)),
                         keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "Ocultar Outros",
@@ -65,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         action: #selector(NSApplication.unhideAllApplications(_:)),
                         keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "Encerrar SF2Player",
+        appMenu.addItem(withTitle: "Encerrar Céu na Terra",
                         action: #selector(NSApplication.terminate(_:)),
                         keyEquivalent: "q")
 

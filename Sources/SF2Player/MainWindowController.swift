@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudioKit
 
 final class MainWindowController: NSWindowController, NSWindowDelegate {
 
@@ -6,6 +7,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let layerCount = 8
     private let audio = MultiSamplerEngine(layerCount: 8)
     private let midi = MIDIManager()
+    private let mapStore = MIDIMapStore()
     private let workQueue = DispatchQueue(label: "br.com.exemplo.sf2player.work", qos: .userInitiated)
 
     // MARK: - Estado
@@ -16,10 +18,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var loadTokens = [Int](repeating: 0, count: 8)
     private var currentMemory = 1
     private var isShutDown = false
+    private var learnMode = false
+    private var armedTarget: MapTarget?
+    private var lastMapped: [String: Double] = [:]
+    private var bluetoothWindow: NSWindow?
 
     // MARK: - Interface: topo
     private var memoryButtons: [ToggleButton] = []
     private let saveButton = ToggleButton(title: "Salvar")
+    private let learnButton = ToggleButton(title: "MIDI LEARN")
+    private let clearMapButton = ToggleButton(title: "Limpar MIDI")
+    private let bluetoothButton = ToggleButton(title: "Bluetooth…")
 
     // MARK: - Interface: mixer
     private var strips: [ChannelStripView] = []
@@ -41,8 +50,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let channelPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let transposeLabel = Theme.label("0 st", size: 12, bold: true)
     private let transposeStepper = NSStepper()
-    private let reverbKnob = KnobView()
-    private let reverbLabel = Theme.label("0%", size: 11)
+    private let reverbTypePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let registersButton = ToggleButton(title: "Pad 4 registros")
 
     // MARK: - Interface: rodapé
     private let keyboard = PianoKeyboardView()
@@ -59,8 +68,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered,
                               defer: false)
-        window.title = "SF2Player"
-        window.minSize = NSSize(width: 1080, height: 680)
+        window.title = "Céu na Terra"
+        window.minSize = NSSize(width: 1080, height: 690)
         window.appearance = NSAppearance(named: .darkAqua)
         window.contentView = BackgroundView()
         window.center()
@@ -92,9 +101,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         shutdown()
     }
 
-    // MARK: - Construção da interface
+    // MARK: - Helpers de layout
 
-    private func vstack(_ views: [NSView], spacing: CGFloat = 4, alignment: NSLayoutConstraint.Attribute = .leading) -> NSStackView {
+    private func vstack(_ views: [NSView], spacing: CGFloat = 4,
+                        alignment: NSLayoutConstraint.Attribute = .leading) -> NSStackView {
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = alignment
@@ -120,13 +130,36 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         view.widthAnchor.constraint(equalToConstant: width).isActive = true
     }
 
+    private func configure(stepper: NSStepper, min: Int, max: Int, action: Selector) {
+        stepper.minValue = Double(min)
+        stepper.maxValue = Double(max)
+        stepper.increment = 1
+        stepper.valueWraps = false
+        stepper.target = self
+        stepper.action = action
+        stepper.refusesFirstResponder = true
+    }
+
+    // MARK: - Construção da interface
+
     private func buildUI() {
         guard let content = window?.contentView else { return }
 
         // ---------- Barra superior ----------
-        let titleLabel = Theme.label("SF2Player", size: 24, bold: true, color: Theme.cyan)
-        let subtitle = Theme.label("Mixer de SoundFonts multicamadas", size: 11, color: Theme.textDim)
+        let titleLabel = Theme.label("Céu na Terra", size: 24, bold: true, color: Theme.cyan)
+        let subtitle = Theme.label("Pads e SoundFonts ao vivo", size: 11, color: Theme.textDim)
         let titleStack = vstack([titleLabel, subtitle], spacing: 0)
+
+        learnButton.isToggle = true
+        learnButton.onColor = Theme.warn
+        learnButton.onTextColor = Theme.dark
+        learnButton.preferredSize = NSSize(width: 104, height: 26)
+        learnButton.onToggle = { [weak self] on in self?.setLearnMode(on) }
+        clearMapButton.preferredSize = NSSize(width: 90, height: 26)
+        clearMapButton.onClick = { [weak self] in self?.confirmClearMappings() }
+        bluetoothButton.preferredSize = NSSize(width: 92, height: 26)
+        bluetoothButton.onClick = { [weak self] in self?.showBluetoothMIDI() }
+        let midiRow = hstack([learnButton, clearMapButton, bluetoothButton], spacing: 6)
 
         var memoryViews: [NSView] = [Theme.label("MEMÓRIA", size: 10, bold: true, color: Theme.textDim)]
         for n in 1...4 {
@@ -144,7 +177,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         let topSpacer = NSView()
         topSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(rawValue: 1), for: .horizontal)
-        let topBar = hstack([titleStack, topSpacer, memoryRow], spacing: 12)
+        let topBar = hstack([titleStack, topSpacer, midiRow, memoryRow], spacing: 18)
 
         // ---------- Mixer: 8 camadas + master ----------
         for index in 0..<layerCount {
@@ -152,8 +185,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             strip.onSelect = { [weak self] i in self?.selectLayer(i) }
             strip.onVolume = { [weak self] i, v in self?.layerVolumeChanged(i, v) }
             strip.onPan = { [weak self] i, p in self?.layerPanChanged(i, p) }
+            strip.onReverb = { [weak self] i, v in self?.layerReverbChanged(i, v) }
             strip.onMute = { [weak self] i, on in self?.layerMuteChanged(i, on) }
             strip.onSolo = { [weak self] i, on in self?.layerSoloChanged(i, on) }
+            strip.onLearn = { [weak self] target in self?.handleLearnClick(target) }
             strips.append(strip)
         }
         strips[0].isSelected = true
@@ -174,11 +209,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         detail.fillColor = Theme.panelMid
         detail.cornerRadius = 10
 
-        fixWidth(fileLabel, 150)
-        loadButton.preferredSize = NSSize(width: 150, height: 26)
+        fixWidth(fileLabel, 130)
+        loadButton.preferredSize = NSSize(width: 130, height: 26)
         let soundColumn = vstack([detailTitle, loadButton, fileLabel], spacing: 4)
 
-        fixWidth(presetPopup, 240)
+        fixWidth(presetPopup, 210)
         presetPopup.addItem(withTitle: "(carregue um arquivo .sf2)")
         presetPopup.isEnabled = false
         let presetColumn = column("Timbre", presetPopup)
@@ -195,25 +230,31 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         channelPopup.target = self
         channelPopup.action = #selector(channelChanged(_:))
         channelPopup.refusesFirstResponder = true
-        fixWidth(channelPopup, 90)
+        fixWidth(channelPopup, 86)
         let channelColumn = column("Canal MIDI", channelPopup)
 
-        configure(stepper: transposeStepper, min: -24, max: 24, action: #selector(transposeChanged(_:)))
+        configure(stepper: transposeStepper, min: -36, max: 36, action: #selector(transposeChanged(_:)))
         fixWidth(transposeLabel, 44)
         let transposeColumn = column("Transposição", hstack([transposeLabel, transposeStepper], spacing: 4))
 
-        reverbKnob.translatesAutoresizingMaskIntoConstraints = false
-        reverbKnob.widthAnchor.constraint(equalToConstant: 34).isActive = true
-        reverbKnob.heightAnchor.constraint(equalToConstant: 34).isActive = true
-        reverbKnob.defaultValue = 0
-        reverbKnob.value = 0
-        fixWidth(reverbLabel, 36)
-        let reverbColumn = column("Reverb", hstack([reverbKnob, reverbLabel], spacing: 4))
+        reverbTypePopup.addItems(withTitles: ["Sala pequena", "Sala média", "Sala grande", "Hall médio",
+                                              "Hall grande", "Placa", "Catedral"])
+        reverbTypePopup.target = self
+        reverbTypePopup.action = #selector(reverbTypeChanged(_:))
+        reverbTypePopup.refusesFirstResponder = true
+        fixWidth(reverbTypePopup, 112)
+        let reverbColumn = column("Tipo de reverb", reverbTypePopup)
 
-        let detailRow = NSStackView(views: [soundColumn, presetColumn, rangeColumn, channelColumn, transposeColumn, reverbColumn])
+        registersButton.preferredSize = NSSize(width: 140, height: 26)
+        registersButton.onColor = Theme.accent
+        registersButton.onClick = { [weak self] in self?.applyFourRegisters() }
+        let shortcutColumn = column("Atalho", registersButton)
+
+        let detailRow = NSStackView(views: [soundColumn, presetColumn, rangeColumn, channelColumn,
+                                            transposeColumn, reverbColumn, shortcutColumn])
         detailRow.orientation = .horizontal
         detailRow.alignment = .top
-        detailRow.spacing = 16
+        detailRow.spacing = 14
         detailRow.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
         detailRow.translatesAutoresizingMaskIntoConstraints = false
         detail.addSubview(detailRow)
@@ -257,7 +298,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         for row in rows {
             row.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         }
-        stripsRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 280).isActive = true
+        stripsRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 290).isActive = true
         stripsRow.setContentHuggingPriority(NSLayoutConstraint.Priority(rawValue: 1), for: .vertical)
         keyboard.translatesAutoresizingMaskIntoConstraints = false
         keyboard.heightAnchor.constraint(equalToConstant: 110).isActive = true
@@ -269,6 +310,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         let title = Theme.label("MASTER", size: 16, bold: true, color: Theme.cyan)
         title.alignment = .center
+        let spacerLine = Theme.label(" ", size: 9, bold: true, color: Theme.textDim)
+        spacerLine.alignment = .center
         let gainCaption = Theme.label("GANHO", size: 9, bold: true, color: Theme.textDim)
         gainCaption.alignment = .center
 
@@ -276,14 +319,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         gainKnob.value = 0
         gainKnob.defaultValue = 0
         gainKnob.translatesAutoresizingMaskIntoConstraints = false
-        gainKnob.widthAnchor.constraint(equalToConstant: 38).isActive = true
-        gainKnob.heightAnchor.constraint(equalToConstant: 38).isActive = true
+        gainKnob.widthAnchor.constraint(equalToConstant: 32).isActive = true
+        gainKnob.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        gainKnob.onLearnClick = { [weak self] in self?.handleLearnClick(.masterGain) }
 
         masterFader.defaultValue = 0.8
         masterFader.translatesAutoresizingMaskIntoConstraints = false
         masterFader.widthAnchor.constraint(equalToConstant: 56).isActive = true
-        masterFader.heightAnchor.constraint(greaterThanOrEqualToConstant: 100).isActive = true
+        masterFader.heightAnchor.constraint(greaterThanOrEqualToConstant: 90).isActive = true
         masterFader.setContentHuggingPriority(NSLayoutConstraint.Priority(rawValue: 1), for: .vertical)
+        masterFader.onLearnClick = { [weak self] in self?.handleLearnClick(.masterVolume) }
 
         masterValueLabel.alignment = .center
         gainValueLabel.alignment = .center
@@ -293,8 +338,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         panicButton.textColor = NSColor.white
         panicButton.onClick = { [weak self] in self?.panicAction(nil) }
 
-        let stack = vstack([title, gainCaption, gainKnob, masterFader, masterValueLabel, gainValueLabel, panicButton],
-                           spacing: 6, alignment: .centerX)
+        let knobColumn = vstack([gainCaption, gainKnob], spacing: 2, alignment: .centerX)
+        let stack = vstack([title, spacerLine, knobColumn, masterFader, masterValueLabel, gainValueLabel, panicButton],
+                           spacing: 5, alignment: .centerX)
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 6, bottom: 8, right: 6)
         stack.translatesAutoresizingMaskIntoConstraints = false
         panel.addSubview(stack)
@@ -307,16 +353,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         return panel
     }
 
-    private func configure(stepper: NSStepper, min: Int, max: Int, action: Selector) {
-        stepper.minValue = Double(min)
-        stepper.maxValue = Double(max)
-        stepper.increment = 1
-        stepper.valueWraps = false
-        stepper.target = self
-        stepper.action = action
-        stepper.refusesFirstResponder = true
-    }
-
     // MARK: - Ligações (eventos)
 
     private func wireEvents() {
@@ -325,13 +361,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         presetPopup.target = self
         presetPopup.action = #selector(presetChanged(_:))
         presetPopup.refusesFirstResponder = true
-
-        reverbKnob.onChange = { [weak self] value in
-            guard let self = self else { return }
-            self.state.layers[self.selected].reverb = value
-            self.reverbLabel.stringValue = "\(Int((value * 100).rounded()))%"
-            self.audio.setReverb(Float(value), layer: self.selected)
-        }
 
         masterFader.onChange = { [weak self] value in
             guard let self = self else { return }
@@ -354,7 +383,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             self?.audio.noteOff(channel: 0, note: note)
         }
 
-        // MIDI físico → áudio (+ destaque visual)
+        // MIDI físico/Bluetooth → áudio
         midi.onNoteOn = { [weak self] channel, note, velocity in
             self?.audio.noteOn(channel: channel, note: note, velocity: velocity)
             DispatchQueue.main.async { self?.keyboard.setNote(Int(note), active: true) }
@@ -364,9 +393,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             DispatchQueue.main.async { self?.keyboard.setNote(Int(note), active: false) }
         }
         midi.onControlChange = { [weak self] channel, controller, value in
-            // Ignora Bank Select, Volume (7) e Pan (10): quem controla é o mixer.
+            guard let self = self else { return }
+            let cc = Int(controller)
+
+            // 1) Modo MIDI Learn: o próximo CC vira o mapeamento do controle armado.
+            if self.mapStore.isLearning {
+                DispatchQueue.main.async { self.learnReceived(channel: channel, controller: cc) }
+                return
+            }
+            // 2) CC mapeado: move o fader/knob/botão da tela.
+            if let target = self.mapStore.target(channel: channel, controller: cc) {
+                let normalized = Double(value) / 127.0
+                DispatchQueue.main.async { self.applyMapped(target, normalized: normalized) }
+                return
+            }
+            // 3) Qualquer outro CC (ex.: pedal sustain) vai para os sons.
             if controller == 0 || controller == 32 || controller == 7 || controller == 10 { return }
-            self?.audio.controlChange(channel: channel, controller: controller, value: value)
+            self.audio.controlChange(channel: channel, controller: controller, value: value)
         }
         midi.onPitchBend = { [weak self] channel, value in
             self?.audio.pitchBend(channel: channel, value: value)
@@ -375,7 +418,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if names.isEmpty {
-                    self.midiLabel.stringValue = "MIDI: nenhum controlador detectado (conecte um teclado USB)"
+                    self.midiLabel.stringValue = "MIDI: nenhum controlador detectado (USB ou Bluetooth)"
                 } else {
                     self.midiLabel.stringValue = "MIDI: " + names.joined(separator: ", ")
                 }
@@ -398,6 +441,135 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         } else {
             applyState(PerformanceState.empty(layerCount: layerCount))
         }
+    }
+
+    // MARK: - MIDI Learn
+
+    private func learnState(for target: MapTarget) -> LearnState {
+        guard learnMode else { return .off }
+        if armedTarget == target { return .armed }
+        return mapStore.binding(for: target) != nil ? .mapped : .available
+    }
+
+    private func refreshLearnVisuals() {
+        for strip in strips {
+            strip.applyLearnStates { target in self.learnState(for: target) }
+        }
+        masterFader.learnState = learnState(for: .masterVolume)
+        gainKnob.learnState = learnState(for: .masterGain)
+    }
+
+    private func setLearnMode(_ on: Bool) {
+        learnMode = on
+        mapStore.isLearning = on
+        armedTarget = nil
+        refreshLearnVisuals()
+        if on {
+            setStatus("MIDI Learn ligado: clique num controle da tela e mexa no fader/knob do seu teclado.")
+        } else {
+            setStatus("MIDI Learn desligado.")
+        }
+    }
+
+    private func handleLearnClick(_ target: MapTarget) {
+        guard learnMode else { return }
+        armedTarget = target
+        refreshLearnVisuals()
+        setStatus("Agora mexa no controle do teclado para mapear: \(target.title)")
+    }
+
+    private func learnReceived(channel: Int, controller: Int) {
+        guard learnMode, let target = armedTarget else { return }
+        mapStore.assign(target, channel: channel, controller: controller)
+        armedTarget = nil
+        refreshLearnVisuals()
+        setStatus("Mapeado: \(target.title) ← CC \(controller) (canal \(channel)). Clique em outro controle para continuar.")
+    }
+
+    private func confirmClearMappings() {
+        guard let window = window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Apagar todos os mapeamentos MIDI?"
+        alert.informativeText = "Os faders e knobs voltam a funcionar só com o mouse até você mapear de novo."
+        alert.addButton(withTitle: "Apagar")
+        alert.addButton(withTitle: "Cancelar")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            self?.mapStore.removeAll()
+            self?.armedTarget = nil
+            self?.refreshLearnVisuals()
+            self?.setStatus("Mapeamentos MIDI apagados.")
+        }
+    }
+
+    private func risingEdge(_ target: MapTarget, _ value: Double) -> Bool {
+        let previous = lastMapped[target.key] ?? 0
+        lastMapped[target.key] = value
+        return previous < 0.5 && value >= 0.5
+    }
+
+    private func applyMapped(_ target: MapTarget, normalized v: Double) {
+        switch target {
+        case .volume(let i):
+            guard i >= 0, i < layerCount else { return }
+            state.layers[i].volume = v
+            audio.setVolume(Float(v), layer: i)
+            strips[i].update(from: state.layers[i])
+        case .pan(let i):
+            guard i >= 0, i < layerCount else { return }
+            state.layers[i].pan = v * 2 - 1
+            audio.setPan(Float(v * 2 - 1), layer: i)
+            strips[i].update(from: state.layers[i])
+        case .reverb(let i):
+            guard i >= 0, i < layerCount else { return }
+            state.layers[i].reverb = v
+            audio.setReverb(Float(v), layer: i)
+            strips[i].update(from: state.layers[i])
+        case .mute(let i):
+            guard i >= 0, i < layerCount else { return }
+            if risingEdge(target, v) {
+                let on = !state.layers[i].muted
+                state.layers[i].muted = on
+                audio.setMute(on, layer: i)
+                strips[i].update(from: state.layers[i])
+            }
+        case .solo(let i):
+            guard i >= 0, i < layerCount else { return }
+            if risingEdge(target, v) {
+                let on = !state.layers[i].soloed
+                state.layers[i].soloed = on
+                audio.setSolo(on, layer: i)
+                strips[i].update(from: state.layers[i])
+            }
+        case .masterVolume:
+            state.masterVolume = v
+            masterFader.value = v
+            audio.setMasterVolume(Float(v))
+            updateMasterLabels()
+        case .masterGain:
+            state.masterGainDB = v * 9
+            gainKnob.value = v
+            audio.setMasterGain(Float(state.masterGainDB))
+            updateMasterLabels()
+        }
+    }
+
+    // MARK: - Bluetooth MIDI
+
+    private func showBluetoothMIDI() {
+        if let existing = bluetoothWindow {
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+        let controller = CABTMIDICentralViewController()
+        let btWindow = NSWindow(contentViewController: controller)
+        btWindow.title = "Conectar teclado MIDI Bluetooth"
+        btWindow.styleMask = [.titled, .closable]
+        btWindow.isReleasedWhenClosed = false
+        btWindow.center()
+        bluetoothWindow = btWindow
+        btWindow.makeKeyAndOrderFront(nil)
+        setStatus("Ligue o teclado Bluetooth e clique em Connect ao lado do nome dele.")
     }
 
     // MARK: - Aplicar estado completo (memórias / sessão)
@@ -429,6 +601,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         audio.setPan(Float(layer.pan), layer: index)
         audio.setMute(layer.muted, layer: index)
         audio.setSolo(layer.soloed, layer: index)
+        audio.setReverbType(layer.reverbType ?? 4, layer: index)
         audio.setReverb(Float(layer.reverb), layer: index)
     }
 
@@ -457,6 +630,37 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func saveMemory() {
         PerformanceStore.save(state, key: "memory.\(currentMemory)")
         setStatus("Performance salva na memória \(currentMemory).")
+    }
+
+    // MARK: - Pad em 4 registros (grave / médio-grave / médio / agudo)
+
+    private func applyFourRegisters() {
+        let source = state.layers[selected]
+        guard source.sf2Path != nil else {
+            setStatus("Carregue um .sf2 na camada selecionada e depois clique em Pad 4 registros.")
+            return
+        }
+        let names = ["GRAVE", "MÉDIO-GRAVE", "MÉDIO", "AGUDO"]
+        let transposes = [-12, 0, 12, 24]
+        let volumes = [0.60, 0.80, 0.70, 0.50]
+
+        for i in 0..<4 {
+            var layer = source
+            layer.title = names[i]
+            layer.transpose = transposes[i]
+            layer.volume = volumes[i]
+            layer.pan = 0
+            layer.lowNote = 0
+            layer.highNote = 127
+            layer.muted = false
+            layer.soloed = false
+            state.layers[i] = layer
+            pushLayerToEngine(i)
+            strips[i].update(from: layer)
+            loadSoundIfNeeded(i)
+        }
+        refreshDetail()
+        setStatus("Pad em 4 registros nas camadas 1–4. Use MIDI LEARN para mapear os 4 faders.")
     }
 
     // MARK: - Seleção de camada e painel de detalhes
@@ -489,8 +693,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         channelPopup.selectItem(at: max(0, min(16, layer.channel)))
         transposeStepper.integerValue = layer.transpose
         transposeLabel.stringValue = transposeText(layer.transpose)
-        reverbKnob.value = layer.reverb
-        reverbLabel.stringValue = "\(Int((layer.reverb * 100).rounded()))%"
+        reverbTypePopup.selectItem(at: max(0, min(6, layer.reverbType ?? 4)))
     }
 
     private func transposeText(_ value: Int) -> String {
@@ -562,6 +765,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         pushLayerToEngine(selected)
     }
 
+    @objc private func reverbTypeChanged(_ sender: NSPopUpButton) {
+        let type = sender.indexOfSelectedItem
+        state.layers[selected].reverbType = type
+        audio.setReverbType(type, layer: selected)
+    }
+
     // MARK: - Ações do mixer
 
     private func layerVolumeChanged(_ index: Int, _ value: Double) {
@@ -572,6 +781,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func layerPanChanged(_ index: Int, _ value: Double) {
         state.layers[index].pan = value
         audio.setPan(Float(value), layer: index)
+    }
+
+    private func layerReverbChanged(_ index: Int, _ value: Double) {
+        state.layers[index].reverb = value
+        audio.setReverb(Float(value), layer: index)
     }
 
     private func layerMuteChanged(_ index: Int, _ on: Bool) {

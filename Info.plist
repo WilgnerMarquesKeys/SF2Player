@@ -17,13 +17,13 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>SF2Player</string>
+    <string>Céu na Terra</string>
     <key>CFBundleDisplayName</key>
-    <string>SF2Player</string>
+    <string>Céu na Terra</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>1.2</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSApplicationCategoryType</key>
@@ -34,6 +34,8 @@
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>O Céu na Terra usa Bluetooth para conectar teclados MIDI sem fio.</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
