@@ -1,4 +1,4 @@
-name: Build SF2Player (macOS)
+name: Build Céu na Terra (macOS)
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write   # necessário para publicar na aba Releases
 
 jobs:
   build:
@@ -26,26 +26,20 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Compilar e empacotar o .app (Universal x86_64 + arm64, macOS 10.15+)
+      - name: Compilar, empacotar e compactar o app
         run: bash scripts/build_app.sh
-
-      - name: Compactar o .app
-        run: |
-          cd build
-          ditto -c -k --sequesterRsrc --keepParent SF2Player.app SF2Player-macOS.zip
-          ls -lh SF2Player-macOS.zip
 
       - name: Enviar como Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SF2Player-macOS
-          path: build/SF2Player-macOS.zip
+          name: CeuNaTerra-macOS
+          path: build/CeuNaTerra-macOS.zip
           if-no-files-found: error
           compression-level: 0
 
-      - name: Publicar na aba Releases (somente tags v*)
+      - name: Publicar na aba Releases (somente quando o push é uma tag v*)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: build/SF2Player-macOS.zip
+          files: build/CeuNaTerra-macOS.zip
           generate_release_notes: true
