@@ -1,5 +1,4 @@
 import AppKit
-import CoreAudioKit
 
 final class MainWindowController: NSWindowController, NSWindowDelegate {
 
@@ -21,7 +20,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var learnMode = false
     private var armedTarget: MapTarget?
     private var lastMapped: [String: Double] = [:]
-    private var bluetoothWindow: NSWindow?
 
     // MARK: - Interface: topo
     private var memoryButtons: [ToggleButton] = []
@@ -557,19 +555,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - Bluetooth MIDI
 
     private func showBluetoothMIDI() {
-        if let existing = bluetoothWindow {
-            existing.makeKeyAndOrderFront(nil)
+        // No Mac, o pareamento de teclados Bluetooth MIDI é feito no app do sistema
+        // "Configuração de Áudio e MIDI" (Audio MIDI Setup).
+        let candidates = ["/System/Applications/Utilities/Audio MIDI Setup.app",
+                          "/Applications/Utilities/Audio MIDI Setup.app"]
+        for path in candidates where FileManager.default.fileExists(atPath: path) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            setStatus("Na janela que abriu: menu Janela > Mostrar Estúdio MIDI, depois o ícone Bluetooth e Conectar.")
             return
         }
-        let controller = CABTMIDICentralViewController()
-        let btWindow = NSWindow(contentViewController: controller)
-        btWindow.title = "Conectar teclado MIDI Bluetooth"
-        btWindow.styleMask = [.titled, .closable]
-        btWindow.isReleasedWhenClosed = false
-        btWindow.center()
-        bluetoothWindow = btWindow
-        btWindow.makeKeyAndOrderFront(nil)
-        setStatus("Ligue o teclado Bluetooth e clique em Connect ao lado do nome dele.")
+        setStatus("Abra o app Configuração de Áudio e MIDI (em Utilitários) para parear o teclado Bluetooth.")
     }
 
     // MARK: - Aplicar estado completo (memórias / sessão)
