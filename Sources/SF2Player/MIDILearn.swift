@@ -9,6 +9,7 @@ enum MapTarget: Hashable {
     case solo(Int)
     case masterVolume
     case masterGain
+    case sound(Int)       // knob do som da camada selecionada (SoundParam.rawValue)
 
     var key: String {
         switch self {
@@ -19,6 +20,7 @@ enum MapTarget: Hashable {
         case .solo(let i): return "solo.\(i)"
         case .masterVolume: return "master.vol"
         case .masterGain: return "master.gain"
+        case .sound(let i): return "snd.\(i)"
         }
     }
 
@@ -33,6 +35,7 @@ enum MapTarget: Hashable {
         case "rev": self = .reverb(i)
         case "mute": self = .mute(i)
         case "solo": self = .solo(i)
+        case "snd": self = .sound(i)
         default: return nil
         }
     }
@@ -46,6 +49,9 @@ enum MapTarget: Hashable {
         case .solo(let i): return "Solo da camada \(i + 1)"
         case .masterVolume: return "Volume master"
         case .masterGain: return "Ganho master"
+        case .sound(let i):
+            let name = SoundParam(rawValue: i)?.title ?? "Parâmetro"
+            return "\(name) da camada selecionada"
         }
     }
 }

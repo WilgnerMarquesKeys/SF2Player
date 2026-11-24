@@ -51,6 +51,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let reverbTypePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let registersButton = ToggleButton(title: "Pad 4 registros")
 
+    // MARK: - Interface: knobs do som (Cutoff, Release, Compressor, Reverb, Sustain, Low, Mid, High)
+    private var soundKnobs: [KnobView] = []
+    private var soundValueLabels: [NSTextField] = []
+    private let linkAllButton = ToggleButton(title: "TODAS")
+    private let pitchPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+
     // MARK: - Interface: rodapé
     private let keyboard = PianoKeyboardView()
     private let octaveDownButton = ToggleButton(title: "Oitava −")
@@ -62,12 +68,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - Inicialização
 
     init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 740),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered,
                               defer: false)
         window.title = "Céu na Terra"
-        window.minSize = NSSize(width: 1080, height: 690)
+        window.minSize = NSSize(width: 1080, height: 700)
         window.appearance = NSAppearance(named: .darkAqua)
         window.contentView = BackgroundView()
         window.center()
@@ -253,13 +259,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         detailRow.orientation = .horizontal
         detailRow.alignment = .top
         detailRow.spacing = 14
-        detailRow.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
-        detailRow.translatesAutoresizingMaskIntoConstraints = false
-        detail.addSubview(detailRow)
+
+        let knobsRow = makeSoundKnobsRow()
+        let detailStack = vstack([detailRow, knobsRow], spacing: 10)
+        detailStack.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
+        detailStack.translatesAutoresizingMaskIntoConstraints = false
+        detail.addSubview(detailStack)
         NSLayoutConstraint.activate([
-            detailRow.leadingAnchor.constraint(equalTo: detail.leadingAnchor),
-            detailRow.topAnchor.constraint(equalTo: detail.topAnchor),
-            detailRow.bottomAnchor.constraint(equalTo: detail.bottomAnchor)
+            detailStack.leadingAnchor.constraint(equalTo: detail.leadingAnchor),
+            detailStack.topAnchor.constraint(equalTo: detail.topAnchor),
+            detailStack.bottomAnchor.constraint(equalTo: detail.bottomAnchor)
         ])
 
         // ---------- Rodapé ----------
@@ -296,10 +305,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         for row in rows {
             row.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         }
-        stripsRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 290).isActive = true
+        stripsRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 280).isActive = true
         stripsRow.setContentHuggingPriority(NSLayoutConstraint.Priority(rawValue: 1), for: .vertical)
         keyboard.translatesAutoresizingMaskIntoConstraints = false
-        keyboard.heightAnchor.constraint(equalToConstant: 110).isActive = true
+        keyboard.heightAnchor.constraint(equalToConstant: 90).isActive = true
     }
 
     private func makeMasterPanel() -> PanelView {
@@ -349,6 +358,101 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor)
         ])
         return panel
+    }
+
+    // MARK: - Knobs do som
+
+    private func makeSoundKnobsRow() -> NSStackView {
+        var columns: [NSView] = []
+        for param in SoundParam.allCases {
+            let knob = KnobView()
+            knob.isBipolar = param.isBipolar
+            knob.defaultValue = param.defaultValue
+            knob.value = param.defaultValue
+            knob.translatesAutoresizingMaskIntoConstraints = false
+            knob.widthAnchor.constraint(equalToConstant: 34).isActive = true
+            knob.heightAnchor.constraint(equalToConstant: 34).isActive = true
+
+            let caption = Theme.label(param.title.uppercased(), size: 9, bold: true, color: Theme.textDim)
+            caption.alignment = .center
+            let valueLabel = Theme.label(param.displayText(param.defaultValue), size: 9, color: Theme.text)
+            valueLabel.alignment = .center
+            fixWidth(caption, 64)
+            fixWidth(valueLabel, 64)
+
+            knob.onChange = { [weak self] value in self?.soundKnobChanged(param, value) }
+            knob.onLearnClick = { [weak self] in self?.handleLearnClick(.sound(param.rawValue)) }
+
+            soundKnobs.append(knob)
+            soundValueLabels.append(valueLabel)
+            columns.append(vstack([caption, knob, valueLabel], spacing: 3, alignment: .centerX))
+        }
+
+        linkAllButton.isToggle = true
+        linkAllButton.preferredSize = NSSize(width: 70, height: 26)
+        linkAllButton.onColor = Theme.cyan
+        linkAllButton.onTextColor = Theme.dark
+        columns.append(column("Todas as camadas", linkAllButton))
+
+        pitchPopup.addItems(withTitles: ["−2 oitavas", "−1 oitava", "Normal", "+1 oitava", "+2 oitavas"])
+        pitchPopup.selectItem(at: 2)
+        pitchPopup.target = self
+        pitchPopup.action = #selector(pitchChanged(_:))
+        pitchPopup.refusesFirstResponder = true
+        fixWidth(pitchPopup, 108)
+        columns.append(column("Altura do áudio", pitchPopup))
+
+        let row = NSStackView(views: columns)
+        row.orientation = .horizontal
+        row.alignment = .top
+        row.spacing = 10
+        return row
+    }
+
+    private func soundKnobChanged(_ param: SoundParam, _ value: Double) {
+        setSoundParam(param, value: value, applyToAll: linkAllButton.isOn)
+    }
+
+    private func setSoundParam(_ param: SoundParam, value: Double, applyToAll: Bool) {
+        let indices: [Int] = applyToAll ? Array(0..<layerCount) : [selected]
+        for index in indices {
+            state.layers[index].set(param, value)
+            pushSoundParams(index)
+            strips[index].update(from: state.layers[index])
+        }
+        refreshSoundKnobs()
+    }
+
+    private func refreshSoundKnobs() {
+        let layer = state.layers[selected]
+        for param in SoundParam.allCases {
+            let value = layer.value(param)
+            soundKnobs[param.rawValue].value = value
+            soundValueLabels[param.rawValue].stringValue = param.displayText(value)
+        }
+    }
+
+    private func pushSoundParams(_ index: Int) {
+        let layer = state.layers[index]
+        audio.setEQ(low: Float(layer.eqLow), mid: Float(layer.eqMid), high: Float(layer.eqHigh),
+                    cutoff: Float(layer.cutoff), layer: index)
+        audio.setCompressor(Float(layer.compressor), layer: index)
+        audio.setEnvelope(release: Float(SoundParam.releaseSeconds(layer.release)),
+                          sustain: Float(layer.sustain), layer: index)
+        audio.setReverb(Float(layer.reverb), layer: index)
+        audio.setPitchShift(semitones: layer.pitchShift, layer: index)
+    }
+
+    private static let pitchValues = [-24, -12, 0, 12, 24]
+
+    @objc private func pitchChanged(_ sender: NSPopUpButton) {
+        let offset = max(0, min(4, sender.indexOfSelectedItem))
+        let semitones = MainWindowController.pitchValues[offset]
+        let indices: [Int] = linkAllButton.isOn ? Array(0..<layerCount) : [selected]
+        for index in indices {
+            state.layers[index].pitchShift = semitones
+            audio.setPitchShift(semitones: semitones, layer: index)
+        }
     }
 
     // MARK: - Ligações (eventos)
@@ -455,6 +559,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         masterFader.learnState = learnState(for: .masterVolume)
         gainKnob.learnState = learnState(for: .masterGain)
+        for (offset, knob) in soundKnobs.enumerated() {
+            knob.learnState = learnState(for: .sound(offset))
+        }
     }
 
     private func setLearnMode(_ on: Bool) {
@@ -549,6 +656,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             gainKnob.value = v
             audio.setMasterGain(Float(state.masterGainDB))
             updateMasterLabels()
+        case .sound(let raw):
+            guard let param = SoundParam(rawValue: raw) else { return }
+            setSoundParam(param, value: v, applyToAll: linkAllButton.isOn)
         }
     }
 
@@ -597,7 +707,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         audio.setMute(layer.muted, layer: index)
         audio.setSolo(layer.soloed, layer: index)
         audio.setReverbType(layer.reverbType ?? 4, layer: index)
-        audio.setReverb(Float(layer.reverb), layer: index)
+        pushSoundParams(index)
     }
 
     // MARK: - Memórias 1–4
@@ -636,13 +746,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             return
         }
         let names = ["GRAVE", "MÉDIO-GRAVE", "MÉDIO", "AGUDO"]
-        let transposes = [-12, 0, 12, 24]
+        let shifts = [-12, 0, 12, 24]
         let volumes = [0.60, 0.80, 0.70, 0.50]
 
         for i in 0..<4 {
             var layer = source
             layer.title = names[i]
-            layer.transpose = transposes[i]
+            layer.transpose = 0
+            layer.pitchShift = shifts[i]
             layer.volume = volumes[i]
             layer.pan = 0
             layer.lowNote = 0
@@ -689,6 +800,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         transposeStepper.integerValue = layer.transpose
         transposeLabel.stringValue = transposeText(layer.transpose)
         reverbTypePopup.selectItem(at: max(0, min(6, layer.reverbType ?? 4)))
+        let pitchOffset = MainWindowController.pitchValues.firstIndex(of: layer.pitchShift) ?? 2
+        pitchPopup.selectItem(at: pitchOffset)
+        refreshSoundKnobs()
     }
 
     private func transposeText(_ value: Int) -> String {
@@ -781,6 +895,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func layerReverbChanged(_ index: Int, _ value: Double) {
         state.layers[index].reverb = value
         audio.setReverb(Float(value), layer: index)
+        if index == selected { refreshSoundKnobs() }
     }
 
     private func layerMuteChanged(_ index: Int, _ on: Bool) {

@@ -13,24 +13,53 @@ enum AudioEngineError: LocalizedError {
     }
 }
 
-/// Uma camada (canal): sampler → reverb → mixer (volume/pan).
+enum EnvelopePhase {
+    case idle
+    case held
+    case releasing
+}
+
+/// Uma camada: sampler → altura → EQ/filtro → compressor → reverb → mixer (volume/pan).
 final class SamplerLayer {
     let sampler = AVAudioUnitSampler()
+    let timePitch = AVAudioUnitTimePitch()
+    let eq = AVAudioUnitEQ(numberOfBands: 4)
+    let compressor: AVAudioUnitEffect
     let reverb = AVAudioUnitReverb()
     let mixer = AVAudioMixerNode()
 
-    // Roteamento (lido pela thread do MIDI; protegido por routeLock do motor)
+    // Roteamento e notas (protegidos por routeLock do motor)
     var low: UInt8 = 0
     var high: UInt8 = 127
     var channel: Int = 0          // 0 = Omni
     var transpose: Int = 0
     var hasSound = false
-    var active = Set<UInt8>()     // notas (já transpostas) soando
+    var held = Set<UInt8>()       // teclas seguradas (notas já transpostas)
+    var pending = Set<UInt8>()    // soltas, mas ainda soando durante o release
+
+    // Envelope da camada (protegido por routeLock)
+    var releaseSeconds: Float = 0
+    var sustainLevel: Float = 1
+    var envGain: Float = 1
+    var phase: EnvelopePhase = .idle
+    var phaseStart: TimeInterval = 0
+    var gainAtPhaseStart: Float = 1
 
     // Mixagem (somente thread principal)
     var volume: Float = 0.8
     var muted = false
     var soloed = false
+    var lastAppliedMix: Float = -1
+
+    init() {
+        var description = AudioComponentDescription()
+        description.componentType = kAudioUnitType_Effect
+        description.componentSubType = kAudioUnitSubType_DynamicsProcessor
+        description.componentManufacturer = kAudioUnitManufacturer_Apple
+        description.componentFlags = 0
+        description.componentFlagsMask = 0
+        compressor = AVAudioUnitEffect(audioComponentDescription: description)
+    }
 
     func accepts(channel incoming: Int, note: UInt8) -> Bool {
         guard hasSound, note >= low, note <= high else { return false }
@@ -46,20 +75,32 @@ final class MultiSamplerEngine {
     private let routeLock = NSLock()
     private let engineLock = NSLock()
     private var configObserver: NSObjectProtocol?
+    private var envelopeTimer: Timer?
     private var bufferConfigured = false
 
     init(layerCount: Int) {
         for _ in 0..<layerCount {
             let layer = SamplerLayer()
             engine.attach(layer.sampler)
+            engine.attach(layer.timePitch)
+            engine.attach(layer.eq)
+            engine.attach(layer.compressor)
             engine.attach(layer.reverb)
             engine.attach(layer.mixer)
-            engine.connect(layer.sampler, to: layer.reverb, format: nil)
+            engine.connect(layer.sampler, to: layer.timePitch, format: nil)
+            engine.connect(layer.timePitch, to: layer.eq, format: nil)
+            engine.connect(layer.eq, to: layer.compressor, format: nil)
+            engine.connect(layer.compressor, to: layer.reverb, format: nil)
             engine.connect(layer.reverb, to: layer.mixer, format: nil)
             engine.connect(layer.mixer, to: engine.mainMixerNode, format: nil)
+
             layer.reverb.loadFactoryPreset(.largeHall)
             layer.reverb.wetDryMix = 0
             layer.reverb.bypass = true
+            layer.timePitch.bypass = true
+            layer.compressor.bypass = true
+            MultiSamplerEngine.configureEQBands(layer)
+            layer.eq.bypass = true
             layer.mixer.outputVolume = layer.volume
             layers.append(layer)
         }
@@ -73,12 +114,43 @@ final class MultiSamplerEngine {
         ) { [weak self] _ in
             try? self?.start()
         }
+
+        // Relógio do envelope (Release/Sustain) a 50 Hz.
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { [weak self] _ in
+            self?.tickEnvelopes()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        envelopeTimer = timer
     }
 
     deinit {
+        envelopeTimer?.invalidate()
         if let observer = configObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+    }
+
+    private static func configureEQBands(_ layer: SamplerLayer) {
+        let bands = layer.eq.bands
+        bands[0].filterType = .lowShelf
+        bands[0].frequency = 120
+        bands[0].gain = 0
+        bands[0].bypass = false
+
+        bands[1].filterType = .parametric
+        bands[1].frequency = 1000
+        bands[1].bandwidth = 1.5
+        bands[1].gain = 0
+        bands[1].bypass = false
+
+        bands[2].filterType = .highShelf
+        bands[2].frequency = 6500
+        bands[2].gain = 0
+        bands[2].bypass = false
+
+        bands[3].filterType = .lowPass       // Cutoff
+        bands[3].frequency = 20000
+        bands[3].bypass = true
     }
 
     // MARK: - Ciclo de vida
@@ -98,6 +170,8 @@ final class MultiSamplerEngine {
     }
 
     func stop() {
+        envelopeTimer?.invalidate()
+        envelopeTimer = nil
         panic()
         engine.stop()
     }
@@ -169,8 +243,11 @@ final class MultiSamplerEngine {
         routeLock.lock()
         let layer = layers[index]
         layer.hasSound = false
-        let notes = Array(layer.active)
-        layer.active.removeAll()
+        let notes = Array(layer.held.union(layer.pending))
+        layer.held.removeAll()
+        layer.pending.removeAll()
+        layer.phase = .idle
+        layer.envGain = 1
         routeLock.unlock()
         for note in notes { layer.sampler.stopNote(note, onChannel: 0) }
     }
@@ -191,7 +268,7 @@ final class MultiSamplerEngine {
     func setVolume(_ value: Float, layer index: Int) {
         guard layers.indices.contains(index) else { return }
         layers[index].volume = max(0, min(1, value))
-        applyMix()
+        applyMixLevels()
     }
 
     func setPan(_ value: Float, layer index: Int) {
@@ -202,13 +279,13 @@ final class MultiSamplerEngine {
     func setMute(_ muted: Bool, layer index: Int) {
         guard layers.indices.contains(index) else { return }
         layers[index].muted = muted
-        applyMix()
+        applyMixLevels()
     }
 
     func setSolo(_ soloed: Bool, layer index: Int) {
         guard layers.indices.contains(index) else { return }
         layers[index].soloed = soloed
-        applyMix()
+        applyMixLevels()
     }
 
     func setReverb(_ amount: Float, layer index: Int) {
@@ -233,6 +310,71 @@ final class MultiSamplerEngine {
         reverb.wetDryMix = mix
     }
 
+    /// EQ de 3 bandas (Low/Mid/High, ±12 dB) + filtro passa-baixa (Cutoff 200 Hz – 20 kHz).
+    /// Todos os valores vão de 0 a 1 (0,5 = 0 dB nas bandas; 1 = Cutoff aberto).
+    func setEQ(low: Float, mid: Float, high: Float, cutoff: Float, layer index: Int) {
+        guard layers.indices.contains(index) else { return }
+        let layer = layers[index]
+        let bands = layer.eq.bands
+
+        let lowDB = (max(0, min(1, low)) - 0.5) * 24
+        let midDB = (max(0, min(1, mid)) - 0.5) * 24
+        let highDB = (max(0, min(1, high)) - 0.5) * 24
+        let c = max(0, min(1, cutoff))
+
+        bands[0].gain = lowDB
+        bands[1].gain = midDB
+        bands[2].gain = highDB
+        bands[3].frequency = Float(200.0 * pow(100.0, Double(c)))
+        bands[3].bypass = c >= 0.995
+
+        let neutral = abs(lowDB) < 0.1 && abs(midDB) < 0.1 && abs(highDB) < 0.1 && c >= 0.995
+        layer.eq.bypass = neutral
+    }
+
+    private func setDynamics<T: BinaryInteger>(_ unit: AVAudioUnit, _ parameter: T, _ value: Float) {
+        _ = AudioUnitSetParameter(unit.audioUnit,
+                                  AudioUnitParameterID(parameter),
+                                  AudioUnitScope(kAudioUnitScope_Global),
+                                  0,
+                                  AudioUnitParameterValue(value),
+                                  0)
+    }
+
+    /// Compressor (processador de dinâmica da Apple). 0 = desligado.
+    func setCompressor(_ amount: Float, layer index: Int) {
+        guard layers.indices.contains(index) else { return }
+        let layer = layers[index]
+        let a = max(0, min(1, amount))
+        layer.compressor.bypass = a < 0.01
+        guard a >= 0.01 else { return }
+
+        let unit = layer.compressor
+        setDynamics(unit, kDynamicsProcessorParam_Threshold, -8 - 22 * a)   // -8 ... -30 dB
+        setDynamics(unit, kDynamicsProcessorParam_HeadRoom, 12 - 9 * a)     // 12 ... 3 dB
+        setDynamics(unit, kDynamicsProcessorParam_AttackTime, 0.005)
+        setDynamics(unit, kDynamicsProcessorParam_ReleaseTime, 0.15)
+        setDynamics(unit, 6, 4 * a)                                          // MasterGain: ganho de compensação
+    }
+
+    /// Muda a altura do áudio em semitons (-24...+24), independente do mapeamento do SoundFont.
+    func setPitchShift(semitones: Int, layer index: Int) {
+        guard layers.indices.contains(index) else { return }
+        let layer = layers[index]
+        let clamped = max(-24, min(24, semitones))
+        layer.timePitch.pitch = Float(clamped * 100)   // em cents
+        layer.timePitch.bypass = (clamped == 0)
+    }
+
+    /// Release (segundos; 0 = release original do SoundFont) e Sustain (nível 0...1).
+    func setEnvelope(release: Float, sustain: Float, layer index: Int) {
+        guard layers.indices.contains(index) else { return }
+        routeLock.lock()
+        layers[index].releaseSeconds = max(0, min(8, release))
+        layers[index].sustainLevel = max(0, min(1, sustain))
+        routeLock.unlock()
+    }
+
     func setMasterVolume(_ value: Float) {
         engine.mainMixerNode.outputVolume = max(0, min(1, value))
     }
@@ -249,12 +391,58 @@ final class MultiSamplerEngine {
         }
     }
 
-    private func applyMix() {
+    // MARK: - Mixagem + envelope
+
+    private func applyMixLevels() {
         let anySolo = layers.contains { $0.soloed }
         for layer in layers {
+            routeLock.lock()
+            let gain = layer.envGain
+            routeLock.unlock()
             let silent = layer.muted || (anySolo && !layer.soloed)
-            layer.mixer.outputVolume = silent ? 0 : layer.volume
+            let target: Float = silent ? 0 : layer.volume * gain
+            if abs(target - layer.lastAppliedMix) > 0.0005 {
+                layer.mixer.outputVolume = target
+                layer.lastAppliedMix = target
+            }
         }
+    }
+
+    private func tickEnvelopes() {
+        let now = ProcessInfo.processInfo.systemUptime
+        for layer in layers {
+            var toStop: [UInt8] = []
+
+            routeLock.lock()
+            switch layer.phase {
+            case .idle:
+                layer.envGain = 1
+            case .held:
+                if layer.sustainLevel < 0.999 {
+                    // Sustain: o nível cai até "sustainLevel" em 1,5 s e fica lá.
+                    let k = min(1, Float(now - layer.phaseStart) / 1.5)
+                    layer.envGain = 1 - (1 - layer.sustainLevel) * k
+                } else {
+                    layer.envGain = 1
+                }
+            case .releasing:
+                let duration = max(0.05, layer.releaseSeconds)
+                let k = min(1, Float(now - layer.phaseStart) / duration)
+                layer.envGain = layer.gainAtPhaseStart * (1 - k)
+                if k >= 1 {
+                    toStop = Array(layer.pending)
+                    layer.pending.removeAll()
+                    layer.phase = .idle
+                }
+            }
+            routeLock.unlock()
+
+            if !toStop.isEmpty {
+                for note in toStop { layer.sampler.stopNote(note, onChannel: 0) }
+                layer.sampler.sendController(120, withValue: 0, onChannel: 0)   // corta o que sobrou
+            }
+        }
+        applyMixLevels()
     }
 
     // MARK: - Notas (podem ser chamadas de qualquer thread, inclusive a do CoreMIDI)
@@ -263,19 +451,40 @@ final class MultiSamplerEngine {
     func noteOn(channel: Int, note: UInt8, velocity: UInt8) {
         guard note < 128 else { return }
         let vel = max(1, min(127, velocity))
+        let now = ProcessInfo.processInfo.systemUptime
         var started: [(SamplerLayer, UInt8)] = []
+        var cut: [(SamplerLayer, UInt8)] = []
 
         routeLock.lock()
         for layer in layers where layer.accepts(channel: channel, note: note) {
             let shifted = Int(note) + layer.transpose
-            if shifted >= 0 && shifted <= 127 {
-                let transposed = UInt8(shifted)
-                layer.active.insert(transposed)
-                started.append((layer, transposed))
+            guard shifted >= 0 && shifted <= 127 else { continue }
+            let transposed = UInt8(shifted)
+
+            if layer.phase == .releasing {
+                // Nota nova durante o fade: corta o que ainda estava esvanecendo.
+                for old in layer.pending where old != transposed {
+                    cut.append((layer, old))
+                }
+                layer.pending.removeAll()
+                layer.phase = .idle
+                layer.envGain = 1
+            } else {
+                layer.pending.remove(transposed)
             }
+            if layer.held.isEmpty {
+                layer.phase = .held
+                layer.phaseStart = now
+                layer.envGain = 1
+            }
+            layer.held.insert(transposed)
+            started.append((layer, transposed))
         }
         routeLock.unlock()
 
+        for (layer, old) in cut {
+            layer.sampler.stopNote(old, onChannel: 0)
+        }
         for (layer, transposed) in started {
             layer.sampler.startNote(transposed, withVelocity: vel, onChannel: 0)
         }
@@ -283,6 +492,7 @@ final class MultiSamplerEngine {
 
     func noteOff(channel: Int, note: UInt8) {
         guard note < 128 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
         var stopped: [(SamplerLayer, UInt8)] = []
 
         routeLock.lock()
@@ -290,9 +500,24 @@ final class MultiSamplerEngine {
             let shifted = Int(note) + layer.transpose
             guard shifted >= 0, shifted <= 127 else { continue }
             let transposed = UInt8(shifted)
-            if layer.active.contains(transposed) {
-                layer.active.remove(transposed)
+            guard layer.held.contains(transposed) else { continue }
+            layer.held.remove(transposed)
+
+            if layer.releaseSeconds > 0.01 {
+                // Release longo: a nota segue soando e a camada inteira esvanece
+                // quando a última tecla for solta.
+                layer.pending.insert(transposed)
+                if layer.held.isEmpty && layer.phase != .releasing {
+                    layer.phase = .releasing
+                    layer.phaseStart = now
+                    layer.gainAtPhaseStart = layer.envGain
+                }
+            } else {
                 stopped.append((layer, transposed))
+                if layer.held.isEmpty && layer.pending.isEmpty {
+                    layer.phase = .idle
+                    layer.envGain = 1
+                }
             }
         }
         routeLock.unlock()
@@ -322,15 +547,18 @@ final class MultiSamplerEngine {
 
     /// Panic: All Notes Off + All Sound Off + solta pedal em todas as camadas.
     func panic() {
-        var pending: [(SamplerLayer, [UInt8])] = []
+        var everything: [(SamplerLayer, [UInt8])] = []
         routeLock.lock()
         for layer in layers {
-            pending.append((layer, Array(layer.active)))
-            layer.active.removeAll()
+            everything.append((layer, Array(layer.held.union(layer.pending))))
+            layer.held.removeAll()
+            layer.pending.removeAll()
+            layer.phase = .idle
+            layer.envGain = 1
         }
         routeLock.unlock()
 
-        for (layer, notes) in pending {
+        for (layer, notes) in everything {
             for note in notes {
                 layer.sampler.stopNote(note, onChannel: 0)
             }
