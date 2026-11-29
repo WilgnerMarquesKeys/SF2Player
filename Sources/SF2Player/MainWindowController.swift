@@ -56,6 +56,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var soundValueLabels: [NSTextField] = []
     private let linkAllButton = ToggleButton(title: "TODAS")
     private let pitchPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let testPitchButton = ToggleButton(title: "Testar afinação")
+    private var pitchTestRunner: PitchTestRunner?
+    private var testRunning = false
+    private var reportWindow: NSWindow?
+    private var reportText = ""
 
     // MARK: - Interface: rodapé
     private let keyboard = PianoKeyboardView()
@@ -402,6 +407,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         fixWidth(pitchPopup, 108)
         columns.append(column("Altura do áudio", pitchPopup))
 
+        testPitchButton.preferredSize = NSSize(width: 124, height: 26)
+        testPitchButton.onClick = { [weak self] in self?.runPitchTest() }
+        columns.append(column("Diagnóstico", testPitchButton))
+
         let row = NSStackView(views: columns)
         row.orientation = .horizontal
         row.alignment = .top
@@ -453,6 +462,102 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             state.layers[index].pitchShift = semitones
             audio.setPitchShift(semitones: semitones, layer: index)
         }
+    }
+
+    // MARK: - Teste de afinação (diagnóstico)
+
+    private func runPitchTest() {
+        guard !testRunning else { return }
+        let index = selected
+        let layer = state.layers[index]
+        guard let path = layer.sf2Path else {
+            setStatus("Carregue um .sf2 na camada selecionada antes de testar a afinação.")
+            return
+        }
+        guard !layer.muted else {
+            setStatus("A camada está em MUTE. Desligue o mute para testar a afinação.")
+            return
+        }
+        guard state.masterVolume > 0.05 else {
+            setStatus("O volume master está zerado. Aumente-o para testar a afinação.")
+            return
+        }
+        try? audio.start()
+        testRunning = true
+        keyboard.releaseAll()
+        audio.panic()
+        keyboard.clearVisual()
+        setStatus("Testando afinação… leva cerca de 25 s. Não toque no teclado.")
+
+        let url = URL(fileURLWithPath: path)
+        let bank = layer.bank
+        let program = layer.program
+        workQueue.async { [weak self] in
+            let inspection = try? SF2Inspector.inspect(url: url, bank: bank, program: program)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let notes = [24, 25, 26, 28, 29, 31, 33, 35, 36, 48, 60, 72, 84, 96]
+                let runner = PitchTestRunner(
+                    audio: self.audio,
+                    layerIndex: index,
+                    notes: notes,
+                    progress: { [weak self] text in self?.setStatus(text) },
+                    completion: { [weak self] results in
+                        guard let self = self else { return }
+                        self.testRunning = false
+                        self.pitchTestRunner = nil
+                        let report = PitchTestReport.make(fileName: (path as NSString).lastPathComponent,
+                                                          layerNumber: index + 1,
+                                                          layer: layer,
+                                                          inspection: inspection,
+                                                          results: results)
+                        self.setStatus("Teste de afinação concluído.")
+                        self.showReport(report)
+                    })
+                self.pitchTestRunner = runner
+                runner.start()
+            }
+        }
+    }
+
+    private func showReport(_ text: String) {
+        reportText = text
+        let frame = NSRect(x: 0, y: 0, width: 860, height: 620)
+        let window = NSWindow(contentRect: frame,
+                              styleMask: [.titled, .closable, .resizable],
+                              backing: .buffered,
+                              defer: false)
+        window.title = "Relatório de afinação"
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.minSize = NSSize(width: 520, height: 320)
+
+        let container = NSView(frame: frame)
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 48, width: frame.width, height: frame.height - 48)
+        scroll.autoresizingMask = [.width, .height]
+        if let textView = scroll.documentView as? NSTextView {
+            textView.isEditable = false
+            textView.isSelectable = true
+            textView.font = NSFont.userFixedPitchFont(ofSize: 11)
+            textView.string = text
+        }
+        let copyButton = NSButton(title: "Copiar relatório", target: self, action: #selector(copyReport))
+        copyButton.frame = NSRect(x: 14, y: 10, width: 160, height: 28)
+        copyButton.autoresizingMask = [.maxXMargin, .maxYMargin]
+
+        container.addSubview(scroll)
+        container.addSubview(copyButton)
+        window.contentView = container
+        window.center()
+        reportWindow = window
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func copyReport() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(reportText, forType: .string)
+        setStatus("Relatório copiado. Cole na conversa.")
     }
 
     // MARK: - Ligações (eventos)

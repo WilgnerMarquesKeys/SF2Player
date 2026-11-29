@@ -78,6 +78,13 @@ final class MultiSamplerEngine {
     private var envelopeTimer: Timer?
     private var bufferConfigured = false
 
+    // Diagnóstico: captura do áudio de saída (usado só no teste de afinação)
+    private let captureLock = NSLock()
+    private var captureBuffer: [Float] = []
+    private var capturing = false
+    private var captureSampleRate: Double = 44100
+    private var tapInstalled = false
+
     init(layerCount: Int) {
         for _ in 0..<layerCount {
             let layer = SamplerLayer()
@@ -389,6 +396,62 @@ final class MultiSamplerEngine {
                 layer.sampler.masterGain = db
             }
         }
+    }
+
+    // MARK: - Diagnóstico (teste de afinação)
+
+    func installCaptureTap() {
+        guard !tapInstalled else { return }
+        tapInstalled = true
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
+            guard let self = self else { return }
+            self.captureLock.lock()
+            if self.capturing, let channelData = buffer.floatChannelData {
+                let frames = Int(buffer.frameLength)
+                let channels = max(1, Int(buffer.format.channelCount))
+                self.captureSampleRate = buffer.format.sampleRate
+                for frame in 0..<frames {
+                    var sum: Float = 0
+                    for channel in 0..<channels { sum += channelData[channel][frame] }
+                    self.captureBuffer.append(sum / Float(channels))
+                }
+            }
+            self.captureLock.unlock()
+        }
+    }
+
+    func removeCaptureTap() {
+        guard tapInstalled else { return }
+        engine.mainMixerNode.removeTap(onBus: 0)
+        tapInstalled = false
+    }
+
+    func beginCapture() {
+        captureLock.lock()
+        captureBuffer.removeAll(keepingCapacity: true)
+        capturing = true
+        captureLock.unlock()
+    }
+
+    func endCapture() -> (samples: [Float], sampleRate: Double) {
+        captureLock.lock()
+        capturing = false
+        let copy = captureBuffer
+        let rate = captureSampleRate
+        captureBuffer = []
+        captureLock.unlock()
+        return (samples: copy, sampleRate: rate)
+    }
+
+    /// Toca uma nota "crua" só na camada indicada (sem filtro de teclas/canal e sem transposição).
+    func testNoteOn(layer index: Int, note: UInt8, velocity: UInt8 = 100) {
+        guard layers.indices.contains(index), note < 128 else { return }
+        layers[index].sampler.startNote(note, withVelocity: velocity, onChannel: 0)
+    }
+
+    func testNoteOff(layer index: Int, note: UInt8) {
+        guard layers.indices.contains(index), note < 128 else { return }
+        layers[index].sampler.stopNote(note, onChannel: 0)
     }
 
     // MARK: - Mixagem + envelope
