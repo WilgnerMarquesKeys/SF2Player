@@ -497,9 +497,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             let normalized = try? SF2Normalizer.prepare(url: url)
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                var normalizerNote = "Normalizador: este SF2 não usa deslocamentos de endereço (nada a corrigir)."
-                if let n = normalized, n.patchedZones > 0 {
-                    normalizerNote = "Normalizador: \(n.patchedZones) zonas usavam deslocamento de endereço e foram convertidas em samples próprios (\(n.createdSamples) cabeçalhos novos; cópia em cache: \(n.url.lastPathComponent))."
+                var normalizerNote = "Normalizador: este SF2 não precisou de correção (nomes de sample únicos e sem deslocamentos de endereço)."
+                if let n = normalized, n.patchedZones > 0 || n.renamedSamples > 0 {
+                    normalizerNote = "Normalizador: \(n.patchedZones) zonas com deslocamento de endereço convertidas e \(n.renamedSamples) samples com nome repetido renomeados (cópia em cache: \(n.url.lastPathComponent))."
                 }
                 let notes = [24, 25, 26, 28, 29, 31, 33, 35, 36, 48, 60, 72, 84, 96]
                 let runner = PitchTestRunner(
@@ -1128,7 +1128,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     guard token == self.loadTokens[index] else { return }
                     self.parsedFiles[index] = file
                     if index == self.selected { self.refreshDetail() }
-                    let fixNote = prepared.patchedZones > 0 ? " (SF2 corrigido: \(prepared.patchedZones) zonas)" : ""
+                    let fixed = prepared.patchedZones > 0 || prepared.renamedSamples > 0
+                    let fixNote = fixed ? " (SF2 corrigido: \(prepared.patchedZones) zonas, \(prepared.renamedSamples) nomes de sample)" : ""
                     self.setStatus("Camada \(index + 1) pronta: \(presetName)\(fixNote)")
                 }
             } catch {

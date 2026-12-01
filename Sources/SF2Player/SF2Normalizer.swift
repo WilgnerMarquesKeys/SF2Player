@@ -8,7 +8,12 @@ import Foundation
 ///
 /// Este normalizador grava (uma vez, em cache) uma cópia do .sf2 onde cada deslocamento vira um
 /// cabeçalho de sample próprio. O áudio (smpl) não é alterado: só a tabela pdta muda.
-/// SoundFonts que não usam esses geradores passam direto, sem cópia.
+///
+/// Também corrige SoundFonts em que VÁRIOS samples têm o MESMO NOME (ex.: todos "...-L" e "...-R").
+/// O carregador da Apple identifica o sample pelo nome e acaba tocando sempre o primeiro deles
+/// (a nota mais grave), só trocando a altura pelo root key da zona. Aqui cada cabeçalho repetido
+/// recebe um nome único.
+/// SoundFonts que não precisam de nenhuma das duas correções passam direto, sem cópia.
 enum SF2Normalizer {
 
     struct Result {
@@ -16,6 +21,7 @@ enum SF2Normalizer {
         let patchedZones: Int     // zonas corrigidas
         let createdSamples: Int   // cabeçalhos de sample criados
         let usedCache: Bool       // true = reaproveitou uma cópia já gerada
+        var renamedSamples: Int = 0   // samples cujo nome repetido virou um nome único
     }
 
     private static let offsetOpers: Set<Int> = [0, 1, 2, 3, 4, 12, 45, 50]
@@ -208,8 +214,26 @@ enum SF2Normalizer {
             }
         }
 
+        // Nomes de sample repetidos: cada cabeçalho repetido recebe um nome único.
+        var allHeaders: [[UInt8]] = []
+        for k in 0..<baseCount {
+            allHeaders.append(Array(shdr[(k * 46)..<((k + 1) * 46)]))
+        }
+        allHeaders.append(contentsOf: newHeaders)
+        var nameCounts: [[UInt8]: Int] = [:]
+        for header in allHeaders {
+            nameCounts[sampleNameBytes(header), default: 0] += 1
+        }
+        var renamed = 0
+        for k in 0..<allHeaders.count {
+            if (nameCounts[sampleNameBytes(allHeaders[k])] ?? 0) > 1 {
+                setUniqueName(&allHeaders[k], index: k)
+                renamed += 1
+            }
+        }
+
         // Nada a corrigir: usa o arquivo original
-        if patched == 0 {
+        if patched == 0 && renamed == 0 {
             return Result(url: url, patchedZones: 0, createdSamples: 0, usedCache: false)
         }
 
@@ -219,12 +243,13 @@ enum SF2Normalizer {
         if fm.fileExists(atPath: cacheURL.path),
            let attributes = try? fm.attributesOfItem(atPath: cacheURL.path),
            let size = attributes[.size] as? NSNumber, size.intValue > 1024 {
-            return Result(url: cacheURL, patchedZones: patched, createdSamples: newHeaders.count, usedCache: true)
+            return Result(url: cacheURL, patchedZones: patched, createdSamples: newHeaders.count,
+                          usedCache: true, renamedSamples: renamed)
         }
 
         // Monta o novo pdta
-        var newShdr = Array(shdr[0..<(baseCount * 46)])
-        for header in newHeaders { newShdr.append(contentsOf: header) }
+        var newShdr: [UInt8] = []
+        for header in allHeaders { newShdr.append(contentsOf: header) }
         newShdr.append(contentsOf: shdr[(baseCount * 46)..<(sampleCount * 46)])
         subs[igenIndex].bytes = igen
         subs[shdrIndex].bytes = newShdr
@@ -280,7 +305,8 @@ enum SF2Normalizer {
         try? fm.removeItem(at: cacheURL)
         try fm.moveItem(at: tempURL, to: cacheURL)
 
-        return Result(url: cacheURL, patchedZones: patched, createdSamples: newHeaders.count, usedCache: false)
+        return Result(url: cacheURL, patchedZones: patched, createdSamples: newHeaders.count,
+                      usedCache: false, renamedSamples: renamed)
     }
 
     // MARK: - Cache
@@ -294,7 +320,7 @@ enum SF2Normalizer {
         let attributes = try fm.attributesOfItem(atPath: url.path)
         let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
         let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let key = "\(url.path)|\(size)|\(Int(modified))|v1"
+        let key = "\(url.path)|\(size)|\(Int(modified))|v2"
         return folder.appendingPathComponent(String(format: "%016llx", fnv1a(key)) + ".sf2")
     }
 
@@ -375,4 +401,24 @@ private func wrU32(_ b: inout [UInt8], _ o: Int, _ v: Int) {
     b[o + 1] = UInt8((x >> 8) & 0xFF)
     b[o + 2] = UInt8((x >> 16) & 0xFF)
     b[o + 3] = UInt8((x >> 24) & 0xFF)
+}
+
+// MARK: - Nomes de sample
+
+private func sampleNameBytes(_ header: [UInt8]) -> [UInt8] {
+    var name: [UInt8] = []
+    for i in 0..<min(20, header.count) {
+        if header[i] == 0 { break }
+        name.append(header[i])
+    }
+    return name
+}
+
+/// Troca o nome por "<12 primeiros caracteres>~<índice com 5 dígitos>" (cabe nos 20 bytes do campo).
+private func setUniqueName(_ header: inout [UInt8], index: Int) {
+    var name = Array(sampleNameBytes(header).prefix(12))
+    name.append(UInt8(ascii: "~"))
+    name.append(contentsOf: Array(String(format: "%05d", index % 100000).utf8))
+    while name.count < 20 { name.append(0) }
+    for i in 0..<20 { header[i] = name[i] }
 }
