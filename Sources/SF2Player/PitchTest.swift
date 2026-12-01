@@ -76,17 +76,19 @@ enum PitchTestReport {
         let fixed = r.fixedKey.map { String($0) } ?? "—"
         let loop = r.loops ? "sim" : "não"
         let range = "\(Theme.noteName(r.keyLow))–\(Theme.noteName(r.keyHigh))"
-        return "teclas \(r.keyLow)-\(r.keyHigh) (\(range)) | vel \(r.velLow)-\(r.velHigh) | raiz \(r.rootKey) (\(rootSource)) | afinação/tecla \(r.scaleTuning) | coarse \(r.coarse) | fine \(r.fine + r.pitchCorrection) | keynum fixo \(fixed) | loop \(loop) | \(r.sampleName) @ \(r.sampleRate) Hz"
+        return "teclas \(r.keyLow)-\(r.keyHigh) (\(range)) | vel \(r.velLow)-\(r.velHigh) | raiz \(r.rootKey) (\(rootSource)) | afinação/tecla \(r.scaleTuning) | coarse \(r.coarse) | fine \(r.fine + r.pitchCorrection) | keynum fixo \(fixed) | loop \(loop) | \(r.sampleName) @ \(r.sampleRate) Hz | trecho do sample: início \(r.sampleStart + r.startOffset) fim \(r.sampleEnd + r.endOffset) (deslocamento início \(r.startOffset), fim \(r.endOffset))"
     }
 
     static func make(fileName: String, layerNumber: Int, layer: LayerState,
-                     inspection: SF2Inspection?, results: [PitchTestResult]) -> String {
+                     inspection: SF2Inspection?, results: [PitchTestResult],
+                     notes: [String] = []) -> String {
         var lines: [String] = []
         let shiftFactor = pow(2.0, Double(layer.pitchShift) / 12.0)
 
         lines.append("RELATÓRIO DE AFINAÇÃO — Céu na Terra")
         lines.append("Arquivo: \(fileName)")
         lines.append("Camada \(layerNumber) · preset [\(layer.bank):\(layer.program)] \(layer.presetName)")
+        lines.append(contentsOf: notes)
         lines.append("Altura do áudio da camada: \(layer.pitchShift) st (entra na conta). Transposição de notas: ignorada no teste (nota crua).")
         lines.append("")
 

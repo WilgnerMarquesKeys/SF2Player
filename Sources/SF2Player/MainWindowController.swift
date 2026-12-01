@@ -494,8 +494,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let program = layer.program
         workQueue.async { [weak self] in
             let inspection = try? SF2Inspector.inspect(url: url, bank: bank, program: program)
+            let normalized = try? SF2Normalizer.prepare(url: url)
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                var normalizerNote = "Normalizador: este SF2 não usa deslocamentos de endereço (nada a corrigir)."
+                if let n = normalized, n.patchedZones > 0 {
+                    normalizerNote = "Normalizador: \(n.patchedZones) zonas usavam deslocamento de endereço e foram convertidas em samples próprios (\(n.createdSamples) cabeçalhos novos; cópia em cache: \(n.url.lastPathComponent))."
+                }
                 let notes = [24, 25, 26, 28, 29, 31, 33, 35, 36, 48, 60, 72, 84, 96]
                 let runner = PitchTestRunner(
                     audio: self.audio,
@@ -510,7 +515,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                                                           layerNumber: index + 1,
                                                           layer: layer,
                                                           inspection: inspection,
-                                                          results: results)
+                                                          results: results,
+                                                          notes: [normalizerNote])
                         self.setStatus("Teste de afinação concluído.")
                         self.showReport(report)
                     })
@@ -1115,12 +1121,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             do {
                 let file = try SF2Parser.parse(url: url)
                 try self.audio.start()
-                try self.audio.loadInstrument(layer: index, url: url, bank: bank, program: program)
+                let prepared = (try? SF2Normalizer.prepare(url: url))
+                    ?? SF2Normalizer.Result(url: url, patchedZones: 0, createdSamples: 0, usedCache: false)
+                try self.audio.loadInstrument(layer: index, url: prepared.url, bank: bank, program: program)
                 DispatchQueue.main.async {
                     guard token == self.loadTokens[index] else { return }
                     self.parsedFiles[index] = file
                     if index == self.selected { self.refreshDetail() }
-                    self.setStatus("Camada \(index + 1) pronta: \(presetName)")
+                    let fixNote = prepared.patchedZones > 0 ? " (SF2 corrigido: \(prepared.patchedZones) zonas)" : ""
+                    self.setStatus("Camada \(index + 1) pronta: \(presetName)\(fixNote)")
                 }
             } catch {
                 DispatchQueue.main.async {

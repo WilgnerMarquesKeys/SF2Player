@@ -16,6 +16,10 @@ struct SF2Region {
     var loops = false
     var sampleName = ""
     var sampleRate = 44100
+    var sampleStart = 0              // início do sample no cabeçalho (em pontos)
+    var sampleEnd = 0
+    var startOffset = 0              // startAddrsOffset + 32768 × coarse
+    var endOffset = 0                // endAddrsOffset + 32768 × coarse
 
     /// Semitons de deslocamento previstos pelo SF2 para uma nota MIDI.
     func semitones(forNote note: Int) -> Double {
@@ -213,6 +217,10 @@ enum SF2Inspector {
 
                         var region = SF2Region()
                         var rootOverride: Int?
+                        var off0 = 0
+                        var off4 = 0
+                        var off1 = 0
+                        var off12 = 0
                         for g in instGlobal + gens {
                             switch g.oper {
                             case 43: region.keyLow = g.lo; region.keyHigh = g.hi
@@ -224,6 +232,10 @@ enum SF2Inspector {
                             case 54:
                                 let mode = g.raw & 3
                                 region.loops = (mode == 1 || mode == 3)
+                            case 0: off0 = g.value
+                            case 4: off4 = g.value
+                            case 1: off1 = g.value
+                            case 12: off12 = g.value
                             case 58: rootOverride = g.value >= 0 ? g.value : nil
                             default: break
                             }
@@ -232,6 +244,10 @@ enum SF2Inspector {
                         let sBase = shdr.offset + sampleID * 46
                         region.sampleName = r.string(sBase, maxLength: 20)
                         region.sampleRate = r.u32(sBase + 36)
+                        region.sampleStart = r.u32(sBase + 20)
+                        region.sampleEnd = r.u32(sBase + 24)
+                        region.startOffset = off0 + 32768 * off4
+                        region.endOffset = off1 + 32768 * off12
                         let original = r.byte(sBase + 40)
                         let correctionRaw = r.byte(sBase + 41)
                         region.pitchCorrection = correctionRaw >= 128 ? correctionRaw - 256 : correctionRaw
