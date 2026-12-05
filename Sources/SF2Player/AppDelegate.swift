@@ -54,6 +54,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
                         keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
+        let settingsItem = appMenu.addItem(withTitle: "Configurações…",
+                                           action: #selector(MainWindowController.openSettings(_:)),
+                                           keyEquivalent: ",")
+        settingsItem.target = target
+        appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Ocultar Céu na Terra",
                         action: #selector(NSApplication.hide(_:)),
                         keyEquivalent: "h")

@@ -45,6 +45,9 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN" "$APP_DIR/Contents/MacOS/$EXEC_NAME"
 chmod +x "$APP_DIR/Contents/MacOS/$EXEC_NAME"
 cp "$ROOT/Info.plist" "$APP_DIR/Contents/Info.plist"
+if [ -f "$ROOT/Resources/AppIcon.icns" ]; then
+  cp "$ROOT/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
 printf "APPL????" > "$APP_DIR/Contents/PkgInfo"
 
 echo "==> Assinando (ad-hoc, sem conta de desenvolvedor)"

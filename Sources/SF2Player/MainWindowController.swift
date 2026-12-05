@@ -61,6 +61,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var testRunning = false
     private var reportWindow: NSWindow?
     private var reportText = ""
+    private let testEQButton = ToggleButton(title: "Testar EQ")
+    private var eqTestRunner: EQTestRunner?
+    private let velocityLabel = Theme.label("100", size: 11, bold: true)
+    private let velocityStepper = NSStepper()
+    private let gearButton = IconButton(kind: .gear, size: 30)
+    private var settingsController: SettingsWindowController?
 
     // MARK: - Interface: rodapé
     private let keyboard = PianoKeyboardView()
@@ -158,6 +164,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let titleLabel = Theme.label("Céu na Terra", size: 24, bold: true, color: Theme.cyan)
         let subtitle = Theme.label("Pads e SoundFonts ao vivo", size: 11, color: Theme.textDim)
         let titleStack = vstack([titleLabel, subtitle], spacing: 0)
+        var titleViews: [NSView] = [titleStack]
+        if let logo = appLogoView() { titleViews.insert(logo, at: 0) }
+        let titleRow = hstack(titleViews, spacing: 10)
+
+        gearButton.onClick = { [weak self] in self?.showSettings() }
+        gearButton.toolTip = "Configurações de áudio"
 
         learnButton.isToggle = true
         learnButton.onColor = Theme.warn
@@ -186,7 +198,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         let topSpacer = NSView()
         topSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(rawValue: 1), for: .horizontal)
-        let topBar = hstack([titleStack, topSpacer, midiRow, memoryRow], spacing: 18)
+        let topBar = hstack([titleRow, topSpacer, midiRow, memoryRow, gearButton], spacing: 18)
 
         // ---------- Mixer: 8 camadas + master ----------
         for index in 0..<layerCount {
@@ -291,7 +303,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         statusLabel.alignment = .right
         statusLabel.setContentHuggingPriority(NSLayoutConstraint.Priority(rawValue: 1), for: .horizontal)
         statusLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(rawValue: 1), for: .horizontal)
-        let bottomRow = hstack([octaveDownButton, octaveLabel, octaveUpButton, midiLabel, statusLabel], spacing: 10)
+        configure(stepper: velocityStepper, min: 20, max: 127, action: #selector(velocityChanged(_:)))
+        velocityStepper.integerValue = 100
+        fixWidth(velocityLabel, 28)
+        let velocityGroup = hstack([Theme.label("Velocity", size: 11, color: Theme.textDim), velocityLabel, velocityStepper], spacing: 4)
+        let bottomRow = hstack([velocityGroup, octaveDownButton, octaveLabel, octaveUpButton, midiLabel, statusLabel], spacing: 10)
 
         // ---------- Montagem ----------
         let rows: [NSView] = [topBar, stripsRow, detail, keyboard, bottomRow]
@@ -409,7 +425,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         testPitchButton.preferredSize = NSSize(width: 124, height: 26)
         testPitchButton.onClick = { [weak self] in self?.runPitchTest() }
-        columns.append(column("Diagnóstico", testPitchButton))
+        testEQButton.preferredSize = NSSize(width: 124, height: 26)
+        testEQButton.onClick = { [weak self] in self?.runEQTest() }
+        columns.append(column("Diagnóstico", vstack([testPitchButton, testEQButton], spacing: 4)))
 
         let row = NSStackView(views: columns)
         row.orientation = .horizontal
@@ -464,6 +482,98 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    // MARK: - Configurações (engrenagem) e logo
+
+    @objc func openSettings(_ sender: Any?) {
+        showSettings()
+    }
+
+    private func showSettings() {
+        if settingsController == nil {
+            settingsController = SettingsWindowController(audio: audio)
+        }
+        settingsController?.refreshFromSystem()
+        settingsController?.showWindow(nil)
+        settingsController?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Plugou ou removeu uma placa de áudio (ou mudou a padrão).
+    private func audioDevicesChanged() {
+        settingsController?.refreshFromSystem()
+        let desired = AudioSettingsStore.load()
+        var target = AudioDevices.defaultOutputID()
+        if let uid = desired.deviceUID, let found = AudioDevices.deviceID(forUID: uid) { target = found }
+        if let current = audio.outputDeviceID, current != target {
+            let result = audio.applyOutputSettings(desired)
+            setStatus(result.message.isEmpty ? "Placa de áudio alterada." : result.message)
+        }
+    }
+
+    private func appLogoView() -> NSView? {
+        guard let path = Bundle.main.path(forResource: "AppIcon", ofType: "icns"),
+              let image = NSImage(contentsOfFile: path) else { return nil }
+        let view = NSImageView(image: image)
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        view.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        return view
+    }
+
+    @objc private func velocityChanged(_ sender: NSStepper) {
+        let value = sender.integerValue
+        keyboard.fixedVelocity = value
+        velocityLabel.stringValue = "\(value)"
+    }
+
+    // MARK: - Teste do EQ (diagnóstico)
+
+    private func runEQTest() {
+        guard !testRunning else { return }
+        let index = selected
+        let layer = state.layers[index]
+        guard layer.sf2Path != nil else {
+            setStatus("Carregue um .sf2 na camada selecionada antes de testar o EQ.")
+            return
+        }
+        guard !layer.muted else {
+            setStatus("A camada está em MUTE. Desligue o mute para testar o EQ.")
+            return
+        }
+        guard state.masterVolume > 0.05 else {
+            setStatus("O volume master está zerado. Aumente-o para testar o EQ.")
+            return
+        }
+        try? audio.start()
+        testRunning = true
+        keyboard.releaseAll()
+        audio.panic()
+        keyboard.clearVisual()
+        setStatus("Testando EQ… leva cerca de 20 s. Não toque no teclado.")
+
+        let note = 48
+        let runner = EQTestRunner(
+            audio: audio,
+            layerIndex: index,
+            note: note,
+            cases: EQTestReport.cases,
+            progress: { [weak self] text in self?.setStatus(text) },
+            completion: { [weak self] results in
+                guard let self = self else { return }
+                self.testRunning = false
+                self.eqTestRunner = nil
+                self.pushSoundParams(index)   // restaura o EQ real da camada
+                let report = EQTestReport.make(layerNumber: index + 1,
+                                               presetName: layer.presetName,
+                                               note: note,
+                                               results: results)
+                self.setStatus("Teste do EQ concluído.")
+                self.showReport(report, title: "Relatório do EQ")
+            })
+        eqTestRunner = runner
+        runner.start()
+    }
+
     // MARK: - Teste de afinação (diagnóstico)
 
     private func runPitchTest() {
@@ -487,7 +597,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         keyboard.releaseAll()
         audio.panic()
         keyboard.clearVisual()
-        setStatus("Testando afinação… leva cerca de 25 s. Não toque no teclado.")
+        setStatus("Testando afinação… leva cerca de 1 minuto. Não toque no teclado.")
 
         let url = URL(fileURLWithPath: path)
         let bank = layer.bank
@@ -501,11 +611,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 if let n = normalized, n.patchedZones > 0 || n.renamedSamples > 0 {
                     normalizerNote = "Normalizador: \(n.patchedZones) zonas com deslocamento de endereço convertidas e \(n.renamedSamples) samples com nome repetido renomeados (cópia em cache: \(n.url.lastPathComponent))."
                 }
-                let notes = [24, 25, 26, 28, 29, 31, 33, 35, 36, 48, 60, 72, 84, 96]
+                var plan: [PitchTestItem] = []
+                for note in [24, 36] { plan.append((note: note, velocity: 100)) }
+                for note in 48...71 { plan.append((note: note, velocity: 100)) }   // C3 a B4: todas as teclas
+                for note in [72, 84, 96] { plan.append((note: note, velocity: 100)) }
+                for item in [(36, 40), (60, 40), (60, 127), (72, 40), (72, 127)] { plan.append((note: item.0, velocity: item.1)) }
                 let runner = PitchTestRunner(
                     audio: self.audio,
                     layerIndex: index,
-                    notes: notes,
+                    plan: plan,
                     progress: { [weak self] text in self?.setStatus(text) },
                     completion: { [weak self] results in
                         guard let self = self else { return }
@@ -526,14 +640,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func showReport(_ text: String) {
+    private func showReport(_ text: String, title: String = "Relatório de afinação") {
         reportText = text
         let frame = NSRect(x: 0, y: 0, width: 860, height: 620)
         let window = NSWindow(contentRect: frame,
                               styleMask: [.titled, .closable, .resizable],
                               backing: .buffered,
                               defer: false)
-        window.title = "Relatório de afinação"
+        window.title = title
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.minSize = NSSize(width: 520, height: 320)
@@ -640,12 +754,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func startServices() {
+        // aplica a placa, a taxa, os bits e o buffer salvos nas Configurações
+        let applied = audio.applyOutputSettings(AudioSettingsStore.load())
+        if !applied.message.isEmpty { setStatus(applied.message) }
         do {
             try audio.start()
         } catch {
             showError("Falha ao iniciar o áudio", detail: error.localizedDescription)
         }
         midi.start()
+        AudioDevices.observeChanges { [weak self] in self?.audioDevicesChanged() }
 
         updateMemoryButtons()
         if let last = PerformanceStore.load(key: "session.last") {

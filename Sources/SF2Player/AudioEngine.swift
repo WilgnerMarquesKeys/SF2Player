@@ -77,6 +77,8 @@ final class MultiSamplerEngine {
     private var configObserver: NSObjectProtocol?
     private var envelopeTimer: Timer?
     private var bufferConfigured = false
+    private(set) var outputDeviceID: AudioDeviceID?
+    private var bufferFrames: UInt32 = 256
 
     // Diagnóstico: captura do áudio de saída (usado só no teste de afinação)
     private let captureLock = NSLock()
@@ -168,7 +170,8 @@ final class MultiSamplerEngine {
 
         if !bufferConfigured {
             bufferConfigured = true
-            MultiSamplerEngine.requestLowLatencyBuffer(frames: 256)
+            let deviceID = outputDeviceID ?? AudioDevices.defaultOutputID()
+            _ = AudioDevices.setBufferFrames(deviceID, bufferFrames)
         }
         if !engine.isRunning {
             engine.prepare()
@@ -203,6 +206,69 @@ final class MultiSamplerEngine {
             mElement: kAudioObjectPropertyElementMaster)
         _ = AudioObjectSetPropertyData(deviceID, &bufferAddress, 0, nil,
                                        UInt32(MemoryLayout<UInt32>.size), &bufferFrames)
+    }
+
+    // MARK: - Placa de áudio, taxa, bits e buffer
+
+    struct ApplyResult {
+        let ok: Bool
+        let message: String
+    }
+
+    /// Aplica a placa de áudio, a taxa de amostragem, a profundidade de bits e o tamanho do buffer.
+    /// Para o motor, ajusta a placa e reinicia. `message` vazia = tudo certo.
+    func applyOutputSettings(_ settings: AudioSettings) -> ApplyResult {
+        panic()
+        engineLock.lock()
+        if engine.isRunning { engine.stop() }
+
+        var notes: [String] = []
+        var ok = true
+
+        var deviceID = AudioDevices.defaultOutputID()
+        if let uid = settings.deviceUID {
+            if let found = AudioDevices.deviceID(forUID: uid) {
+                deviceID = found
+            } else {
+                notes.append("A placa escolhida não está conectada; usando a padrão do sistema.")
+            }
+        }
+
+        if let audioUnit = engine.outputNode.audioUnit {
+            var id = deviceID
+            let status = AudioUnitSetProperty(audioUnit,
+                                              AudioUnitPropertyID(kAudioOutputUnitProperty_CurrentDevice),
+                                              AudioUnitScope(kAudioUnitScope_Global),
+                                              0,
+                                              &id,
+                                              UInt32(MemoryLayout<AudioDeviceID>.size))
+            if status != noErr {
+                ok = false
+                notes.append("Não foi possível selecionar a placa (erro \(status)).")
+            }
+        }
+        if let rate = settings.sampleRate, !AudioDevices.setNominalRate(deviceID, rate) {
+            notes.append("A placa não aceitou \(Int(rate)) Hz.")
+        }
+        if let bits = settings.bitDepth,
+           !AudioDevices.setBitDepth(deviceID, bits: bits, rate: AudioDevices.nominalRate(deviceID)) {
+            notes.append("A placa não aceitou \(bits) bits.")
+        }
+        bufferFrames = UInt32(max(16, settings.bufferFrames))
+        if !AudioDevices.setBufferFrames(deviceID, bufferFrames) {
+            notes.append("A placa não aceitou o buffer de \(settings.bufferFrames) frames.")
+        }
+        outputDeviceID = deviceID
+        bufferConfigured = true
+        engineLock.unlock()
+
+        do {
+            try start()
+        } catch {
+            ok = false
+            notes.append("Falha ao reiniciar o áudio: \(error.localizedDescription)")
+        }
+        return ApplyResult(ok: ok, message: notes.joined(separator: " "))
     }
 
     // MARK: - SoundFont por camada

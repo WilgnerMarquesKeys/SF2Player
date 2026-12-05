@@ -13,6 +13,9 @@ final class PianoKeyboardView: NSView {
     }
     let noteCount = 61   // 5 oitavas + 1 (Dó a Dó)
 
+    /// Velocity usada ao clicar nas teclas e ao usar o teclado do computador.
+    var fixedVelocity = 100
+
     var onNoteOn: ((UInt8, UInt8) -> Void)?
     var onNoteOff: ((UInt8) -> Void)?
 
@@ -172,7 +175,7 @@ final class PianoKeyboardView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         guard let n = note(at: point) else { return }
         mouseNote = n
-        trigger(n, on: true, velocity: velocity(at: point))
+        trigger(n, on: true, velocity: fixedVelocity)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -181,7 +184,7 @@ final class PianoKeyboardView: NSView {
         if n != mouseNote {
             if let old = mouseNote { trigger(old, on: false) }
             mouseNote = n
-            if let new = n { trigger(new, on: true, velocity: velocity(at: point)) }
+            if let new = n { trigger(new, on: true, velocity: fixedVelocity) }
         }
     }
 
@@ -206,7 +209,7 @@ final class PianoKeyboardView: NSView {
         let note = firstNote + 12 + semitone
         guard note <= 127 else { return }
         keyboardNotes[event.keyCode] = note
-        trigger(note, on: true, velocity: 96)
+        trigger(note, on: true, velocity: fixedVelocity)
     }
 
     override func keyUp(with event: NSEvent) {
