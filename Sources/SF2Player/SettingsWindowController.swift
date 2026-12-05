@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 
 /// Janela de Configurações (engrenagem): placa de áudio, motor de bits e latência.
 final class SettingsWindowController: NSWindowController {

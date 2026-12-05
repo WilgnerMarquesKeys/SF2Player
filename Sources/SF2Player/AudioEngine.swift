@@ -51,6 +51,13 @@ final class SamplerLayer {
     var soloed = false
     var lastAppliedMix: Float = -1
 
+    // Cadeia de efeitos dinâmica: só entra no caminho do áudio o que está em uso (menos CPU)
+    var needsPitch = false
+    var needsEQ = false
+    var needsComp = false
+    var needsReverb = false
+    var chainMask = -1
+
     init() {
         var description = AudioComponentDescription()
         description.componentType = kAudioUnitType_Effect
@@ -96,12 +103,10 @@ final class MultiSamplerEngine {
             engine.attach(layer.compressor)
             engine.attach(layer.reverb)
             engine.attach(layer.mixer)
-            engine.connect(layer.sampler, to: layer.timePitch, format: nil)
-            engine.connect(layer.timePitch, to: layer.eq, format: nil)
-            engine.connect(layer.eq, to: layer.compressor, format: nil)
-            engine.connect(layer.compressor, to: layer.reverb, format: nil)
-            engine.connect(layer.reverb, to: layer.mixer, format: nil)
+            // Começa "enxuto": sampler → mixer. Pitch, EQ, compressor e reverb só entram quando usados.
+            engine.connect(layer.sampler, to: layer.mixer, fromBus: 0, toBus: 0, format: nil)
             engine.connect(layer.mixer, to: engine.mainMixerNode, format: nil)
+            layer.chainMask = 0
 
             layer.reverb.loadFactoryPreset(.largeHall)
             layer.reverb.wetDryMix = 0
@@ -366,6 +371,8 @@ final class MultiSamplerEngine {
         let clamped = max(0, min(1, amount))
         layers[index].reverb.wetDryMix = clamped * 100
         layers[index].reverb.bypass = clamped < 0.001
+        layers[index].needsReverb = clamped >= 0.001
+        updateChain(layers[index])
     }
 
     private static let reverbPresets: [AVAudioUnitReverbPreset] = [
@@ -403,6 +410,8 @@ final class MultiSamplerEngine {
 
         let neutral = abs(lowDB) < 0.1 && abs(midDB) < 0.1 && abs(highDB) < 0.1 && c >= 0.995
         layer.eq.bypass = neutral
+        layer.needsEQ = !neutral
+        updateChain(layer)
     }
 
     private func setDynamics<T: BinaryInteger>(_ unit: AVAudioUnit, _ parameter: T, _ value: Float) {
@@ -420,6 +429,8 @@ final class MultiSamplerEngine {
         let layer = layers[index]
         let a = max(0, min(1, amount))
         layer.compressor.bypass = a < 0.01
+        layer.needsComp = a >= 0.01
+        updateChain(layer)
         guard a >= 0.01 else { return }
 
         let unit = layer.compressor
@@ -437,6 +448,8 @@ final class MultiSamplerEngine {
         let clamped = max(-24, min(24, semitones))
         layer.timePitch.pitch = Float(clamped * 100)   // em cents
         layer.timePitch.bypass = (clamped == 0)
+        layer.needsPitch = (clamped != 0)
+        updateChain(layer)
     }
 
     /// Release (segundos; 0 = release original do SoundFont) e Sustain (nível 0...1).
@@ -521,6 +534,25 @@ final class MultiSamplerEngine {
     }
 
     // MARK: - Mixagem + envelope
+
+    /// Remonta o caminho do áudio da camada com só os efeitos que estão em uso.
+    /// (Usa barramentos explícitos: o `connect` simples para um mixer criaria uma entrada nova a cada vez.)
+    private func updateChain(_ layer: SamplerLayer) {
+        let mask = (layer.needsPitch ? 1 : 0) | (layer.needsEQ ? 2 : 0) | (layer.needsComp ? 4 : 0) | (layer.needsReverb ? 8 : 0)
+        if mask == layer.chainMask { return }
+        layer.chainMask = mask
+
+        var nodes: [AVAudioNode] = [layer.sampler]
+        if layer.needsPitch { nodes.append(layer.timePitch) }
+        if layer.needsEQ { nodes.append(layer.eq) }
+        if layer.needsComp { nodes.append(layer.compressor) }
+        if layer.needsReverb { nodes.append(layer.reverb) }
+        nodes.append(layer.mixer)
+
+        for index in 0..<(nodes.count - 1) {
+            engine.connect(nodes[index], to: nodes[index + 1], fromBus: 0, toBus: 0, format: nil)
+        }
+    }
 
     private func applyMixLevels() {
         let anySolo = layers.contains { $0.soloed }

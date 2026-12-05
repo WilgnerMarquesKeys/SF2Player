@@ -66,6 +66,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let velocityLabel = Theme.label("100", size: 11, bold: true)
     private let velocityStepper = NSStepper()
     private let gearButton = IconButton(kind: .gear, size: 30)
+    private let perfLabel = Theme.label("", size: 11, color: Theme.textDim)
+    private let monitor = PerformanceMonitor()
     private var settingsController: SettingsWindowController?
 
     // MARK: - Interface: rodapé
@@ -108,6 +110,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         if isShutDown { return }
         isShutDown = true
         PerformanceStore.save(state, key: "session.last")
+        monitor.stop()
         midi.stop()
         audio.stop()
     }
@@ -307,7 +310,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         velocityStepper.integerValue = 100
         fixWidth(velocityLabel, 28)
         let velocityGroup = hstack([Theme.label("Velocity", size: 11, color: Theme.textDim), velocityLabel, velocityStepper], spacing: 4)
-        let bottomRow = hstack([velocityGroup, octaveDownButton, octaveLabel, octaveUpButton, midiLabel, statusLabel], spacing: 10)
+        perfLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(rawValue: 900), for: .horizontal)
+        let bottomRow = hstack([velocityGroup, octaveDownButton, octaveLabel, octaveUpButton, midiLabel, statusLabel, perfLabel], spacing: 10)
 
         // ---------- Montagem ----------
         let rows: [NSView] = [topBar, stripsRow, detail, keyboard, bottomRow]
@@ -479,6 +483,35 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         for index in indices {
             state.layers[index].pitchShift = semitones
             audio.setPitchShift(semitones: semitones, layer: index)
+        }
+    }
+
+    // MARK: - Memória dos SoundFonts
+
+    /// Soma do tamanho dos arquivos .sf2 das camadas (cada camada guarda a própria cópia na memória).
+    private func soundMemoryBytes() -> UInt64 {
+        var total: UInt64 = 0
+        for layer in state.layers {
+            guard let path = layer.sf2Path,
+                  let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+                  let size = attributes[.size] as? NSNumber else { continue }
+            total += size.uint64Value
+        }
+        return total
+    }
+
+    private func soundSummary() -> String {
+        let total = Double(soundMemoryBytes()) / 1_073_741_824
+        return total > 0 ? String(format: "SF2 %.1f GB", total) : ""
+    }
+
+    private func warnIfMemoryHeavy() {
+        let total = soundMemoryBytes()
+        let physical = ProcessInfo.processInfo.physicalMemory
+        if total > physical / 2 {
+            let gb = Double(total) / 1_073_741_824
+            let ram = Double(physical) / 1_073_741_824
+            setStatus(String(format: "Atenção: os SoundFonts somam %.1f GB e este Mac tem %.0f GB de RAM. Isso causa atraso e falhas. Use menos camadas ou arquivos menores.", gb, ram))
         }
     }
 
@@ -764,6 +797,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         midi.start()
         AudioDevices.observeChanges { [weak self] in self?.audioDevicesChanged() }
+        monitor.extraText = { [weak self] in self?.soundSummary() ?? "" }
+        monitor.onUpdate = { [weak self] text, tip in
+            self?.perfLabel.stringValue = text
+            self?.perfLabel.toolTip = tip
+        }
+        monitor.start()
 
         updateMemoryButtons()
         if let last = PerformanceStore.load(key: "session.last") {
@@ -1249,6 +1288,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     let fixed = prepared.patchedZones > 0 || prepared.renamedSamples > 0
                     let fixNote = fixed ? " (SF2 corrigido: \(prepared.patchedZones) zonas, \(prepared.renamedSamples) nomes de sample)" : ""
                     self.setStatus("Camada \(index + 1) pronta: \(presetName)\(fixNote)")
+                    self.warnIfMemoryHeavy()
                 }
             } catch {
                 DispatchQueue.main.async {
