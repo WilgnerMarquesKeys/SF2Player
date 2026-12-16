@@ -23,7 +23,10 @@ enum EnvelopePhase {
 final class SamplerLayer {
     let sampler = AVAudioUnitSampler()
     let timePitch = AVAudioUnitTimePitch()
-    let eq = AVAudioUnitEQ(numberOfBands: 4)
+    let eq = AVAudioUnitEQ(numberOfBands: 4)           // "tom" (Low/Mid/High da tela principal + Cutoff)
+    let eq8 = AVAudioUnitEQ(numberOfBands: 8)          // EQ paramétrico do editor de timbre
+    let drive = AVAudioUnitDistortion()
+    let delay = AVAudioUnitDelay()
     let compressor: AVAudioUnitEffect
     let reverb = AVAudioUnitReverb()
     let mixer = AVAudioMixerNode()
@@ -36,6 +39,7 @@ final class SamplerLayer {
     var hasSound = false
     var held = Set<UInt8>()       // teclas seguradas (notas já transpostas)
     var pending = Set<UInt8>()    // soltas, mas ainda soando durante o release
+    var sustained = Set<UInt8>()  // soltas com o pedal de sustain pisado
 
     // Envelope da camada (protegido por routeLock)
     var releaseSeconds: Float = 0
@@ -57,6 +61,32 @@ final class SamplerLayer {
     var needsComp = false
     var needsReverb = false
     var chainMask = -1
+    var needsEQ8 = false
+    var reverbTypeIndex = -1
+    var needsDrive = false
+    var needsDelay = false
+
+    // Editor de timbre
+    var eqBands: [EQBandState] = EQBandState.defaults()
+    var attackSeconds: Float = 0          // protegido por routeLock
+    var decaySeconds: Float = 1.5         // protegido por routeLock
+    var basePan: Float = 0
+    var tremOn = false
+    var tremRate: Float = 4
+    var tremDepth: Float = 0.5
+    var panOn = false
+    var panRate: Float = 2
+    var panDepth: Float = 0.5
+    var tremGain: Float = 1
+    var lastAppliedPan: Float = 2
+    var meterPeak: Float = 0
+    var compMacro: Float = 0
+    var compEditorOn = false
+    var compThreshold: Float = -20
+    var compHeadroom: Float = 8
+    var compAttack: Float = 0.02
+    var compRelease: Float = 0.15
+    var compGain: Float = 0
 
     init() {
         var description = AudioComponentDescription()
@@ -86,6 +116,9 @@ final class MultiSamplerEngine {
     private var bufferConfigured = false
     private(set) var outputDeviceID: AudioDeviceID?
     private var bufferFrames: UInt32 = 256
+    private var sustainDown = false
+    private var globalTranspose = 0
+    private var captureStartUptime: Double = 0
 
     // Diagnóstico: captura do áudio de saída (usado só no teste de afinação)
     private let captureLock = NSLock()
@@ -100,6 +133,9 @@ final class MultiSamplerEngine {
             engine.attach(layer.sampler)
             engine.attach(layer.timePitch)
             engine.attach(layer.eq)
+            engine.attach(layer.eq8)
+            engine.attach(layer.drive)
+            engine.attach(layer.delay)
             engine.attach(layer.compressor)
             engine.attach(layer.reverb)
             engine.attach(layer.mixer)
@@ -115,6 +151,14 @@ final class MultiSamplerEngine {
             layer.compressor.bypass = true
             MultiSamplerEngine.configureEQBands(layer)
             layer.eq.bypass = true
+            MultiSamplerEngine.configureEQ8Bands(layer)
+            layer.eq8.bypass = true
+            layer.drive.loadFactoryPreset(.multiDistortedCubed)
+            layer.drive.wetDryMix = 0
+            layer.drive.bypass = true
+            layer.delay.wetDryMix = 0
+            layer.delay.bypass = true
+            MultiSamplerEngine.installMeter(layer)
             layer.mixer.outputVolume = layer.volume
             layers.append(layer)
         }
@@ -141,6 +185,32 @@ final class MultiSamplerEngine {
         envelopeTimer?.invalidate()
         if let observer = configObserver {
             NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private static func configureEQ8Bands(_ layer: SamplerLayer) {
+        let bands = layer.eq8.bands
+        for (index, state) in layer.eqBands.enumerated() where index < bands.count {
+            bands[index].filterType = .parametric
+            bands[index].frequency = Float(state.frequency)
+            bands[index].bandwidth = 1.0
+            bands[index].gain = 0
+            bands[index].bypass = true
+        }
+    }
+
+    /// Medidor de nível da camada (pico do último bloco de áudio).
+    private static func installMeter(_ layer: SamplerLayer) {
+        layer.mixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak layer] buffer, _ in
+            guard let layer = layer, let data = buffer.floatChannelData else { return }
+            let frames = Int(buffer.frameLength)
+            let channel = data[0]
+            var peak: Float = 0
+            for i in 0..<frames {
+                let value = abs(channel[i])
+                if value > peak { peak = value }
+            }
+            layer.meterPeak = peak
         }
     }
 
@@ -321,9 +391,10 @@ final class MultiSamplerEngine {
         routeLock.lock()
         let layer = layers[index]
         layer.hasSound = false
-        let notes = Array(layer.held.union(layer.pending))
+        let notes = Array(layer.held.union(layer.pending).union(layer.sustained))
         layer.held.removeAll()
         layer.pending.removeAll()
+        layer.sustained.removeAll()
         layer.phase = .idle
         layer.envGain = 1
         routeLock.unlock()
@@ -351,7 +422,12 @@ final class MultiSamplerEngine {
 
     func setPan(_ value: Float, layer index: Int) {
         guard layers.indices.contains(index) else { return }
-        layers[index].mixer.pan = max(-1, min(1, value))
+        let layer = layers[index]
+        layer.basePan = max(-1, min(1, value))
+        if !layer.panOn {
+            layer.mixer.pan = layer.basePan
+            layer.lastAppliedPan = layer.basePan
+        }
     }
 
     func setMute(_ muted: Bool, layer index: Int) {
@@ -384,6 +460,8 @@ final class MultiSamplerEngine {
         guard layers.indices.contains(index) else { return }
         let presets = MultiSamplerEngine.reverbPresets
         let safe = max(0, min(presets.count - 1, type))
+        if layers[index].reverbTypeIndex == safe { return }
+        layers[index].reverbTypeIndex = safe
         let reverb = layers[index].reverb
         let mix = reverb.wetDryMix
         reverb.loadFactoryPreset(presets[safe])
@@ -427,18 +505,46 @@ final class MultiSamplerEngine {
     func setCompressor(_ amount: Float, layer index: Int) {
         guard layers.indices.contains(index) else { return }
         let layer = layers[index]
-        let a = max(0, min(1, amount))
-        layer.compressor.bypass = a < 0.01
-        layer.needsComp = a >= 0.01
+        layer.compMacro = max(0, min(1, amount))
+        applyCompressor(layer)
+    }
+
+    /// Compressor do editor de timbre (valores já em unidades reais).
+    func setCompressorEditor(on: Bool, threshold: Float, headroom: Float, attack: Float,
+                             release: Float, gain: Float, layer index: Int) {
+        guard layers.indices.contains(index) else { return }
+        let layer = layers[index]
+        layer.compEditorOn = on
+        layer.compThreshold = threshold
+        layer.compHeadroom = headroom
+        layer.compAttack = attack
+        layer.compRelease = release
+        layer.compGain = gain
+        applyCompressor(layer)
+    }
+
+    private func applyCompressor(_ layer: SamplerLayer) {
+        let a = layer.compMacro
+        let active = layer.compEditorOn || a >= 0.01
+        layer.compressor.bypass = !active
+        layer.needsComp = active
         updateChain(layer)
-        guard a >= 0.01 else { return }
+        guard active else { return }
 
         let unit = layer.compressor
-        setDynamics(unit, kDynamicsProcessorParam_Threshold, -8 - 22 * a)   // -8 ... -30 dB
-        setDynamics(unit, kDynamicsProcessorParam_HeadRoom, 12 - 9 * a)     // 12 ... 3 dB
-        setDynamics(unit, kDynamicsProcessorParam_AttackTime, 0.005)
-        setDynamics(unit, kDynamicsProcessorParam_ReleaseTime, 0.15)
-        setDynamics(unit, 6, 4 * a)                                          // MasterGain: ganho de compensação
+        if layer.compEditorOn {
+            setDynamics(unit, kDynamicsProcessorParam_Threshold, layer.compThreshold)
+            setDynamics(unit, kDynamicsProcessorParam_HeadRoom, layer.compHeadroom)
+            setDynamics(unit, kDynamicsProcessorParam_AttackTime, layer.compAttack)
+            setDynamics(unit, kDynamicsProcessorParam_ReleaseTime, layer.compRelease)
+            setDynamics(unit, 6, layer.compGain)                                // MasterGain
+        } else {
+            setDynamics(unit, kDynamicsProcessorParam_Threshold, -8 - 22 * a)   // -8 ... -30 dB
+            setDynamics(unit, kDynamicsProcessorParam_HeadRoom, 12 - 9 * a)     // 12 ... 3 dB
+            setDynamics(unit, kDynamicsProcessorParam_AttackTime, 0.005)
+            setDynamics(unit, kDynamicsProcessorParam_ReleaseTime, 0.15)
+            setDynamics(unit, 6, 4 * a)                                          // ganho de compensação
+        }
     }
 
     /// Muda a altura do áudio em semitons (-24...+24), independente do mapeamento do SoundFont.
@@ -461,6 +567,109 @@ final class MultiSamplerEngine {
         routeLock.unlock()
     }
 
+    // MARK: - Editor de timbre
+
+    static func bandwidthOctaves(forQ q: Double) -> Double {
+        let safeQ = max(0.1, min(20, q))
+        return max(0.05, min(5, 2 * asinh(1 / (2 * safeQ)) / log(2.0)))
+    }
+
+    /// EQ paramétrico de 8 bandas (só entra no caminho do áudio se alguma banda estiver ativa).
+    func setEQBands(_ bands: [EQBandState], layer index: Int) {
+        guard layers.indices.contains(index), bands.count == 8 else { return }
+        let layer = layers[index]
+        layer.eqBands = bands
+        let units = layer.eq8.bands
+        var anyActive = false
+        for (i, band) in bands.enumerated() where i < units.count {
+            let unit = units[i]
+            unit.frequency = Float(max(20, min(20000, band.frequency)))
+            switch band.type {
+            case 1: unit.filterType = .lowShelf
+            case 2: unit.filterType = .highShelf
+            case 3: unit.filterType = .highPass
+            case 4: unit.filterType = .bandStop
+            default: unit.filterType = .parametric
+            }
+            unit.bandwidth = Float(MultiSamplerEngine.bandwidthOctaves(forQ: band.q))
+            unit.gain = Float(max(-18, min(18, band.gain)))
+            let usesGain = band.type <= 2
+            let active = band.enabled && (usesGain ? abs(band.gain) > 0.05 : true)
+            unit.bypass = !active
+            if active { anyActive = true }
+        }
+        layer.eq8.bypass = !anyActive
+        layer.needsEQ8 = anyActive
+        updateChain(layer)
+    }
+
+    func setEnvelopeShape(attack: Float, decay: Float, layer index: Int) {
+        guard layers.indices.contains(index) else { return }
+        routeLock.lock()
+        layers[index].attackSeconds = max(0, min(5, attack))
+        layers[index].decaySeconds = max(0.05, min(8.05, decay))
+        routeLock.unlock()
+    }
+
+    func setDelay(on: Bool, time: Float, feedback: Float, mix: Float, layer index: Int) {
+        guard layers.indices.contains(index) else { return }
+        let layer = layers[index]
+        let active = on && mix > 0.5
+        layer.delay.delayTime = TimeInterval(max(0, min(2, time)))
+        layer.delay.feedback = max(-100, min(100, feedback))
+        layer.delay.lowPassCutoff = 8000
+        layer.delay.wetDryMix = max(0, min(100, mix))
+        layer.delay.bypass = !active
+        layer.needsDelay = active
+        updateChain(layer)
+    }
+
+    func setDrive(on: Bool, preGain: Float, mix: Float, layer index: Int) {
+        guard layers.indices.contains(index) else { return }
+        let layer = layers[index]
+        let active = on && mix > 0.5
+        layer.drive.preGain = max(-80, min(20, preGain))
+        layer.drive.wetDryMix = max(0, min(100, mix))
+        layer.drive.bypass = !active
+        layer.needsDrive = active
+        updateChain(layer)
+    }
+
+    func setTremolo(on: Bool, rate: Float, depth: Float, layer index: Int) {
+        guard layers.indices.contains(index) else { return }
+        let layer = layers[index]
+        layer.tremOn = on
+        layer.tremRate = max(0.1, min(20, rate))
+        layer.tremDepth = max(0, min(1, depth))
+        if !on { layer.tremGain = 1 }
+    }
+
+    func setAutoPan(on: Bool, rate: Float, depth: Float, layer index: Int) {
+        guard layers.indices.contains(index) else { return }
+        let layer = layers[index]
+        layer.panOn = on
+        layer.panRate = max(0.1, min(20, rate))
+        layer.panDepth = max(0, min(1, depth))
+        if !on {
+            layer.mixer.pan = layer.basePan
+            layer.lastAppliedPan = layer.basePan
+        }
+    }
+
+    /// Transposição global (tela principal: Transpose + Oitava), em semitons.
+    func setGlobalTranspose(_ semitones: Int) {
+        panic()
+        routeLock.lock()
+        globalTranspose = max(-48, min(48, semitones))
+        routeLock.unlock()
+    }
+
+    /// Último nível de pico medido na camada (0 a 1, aproximadamente).
+    func layerPeak(_ index: Int) -> Float {
+        guard layers.indices.contains(index) else { return 0 }
+        return layers[index].meterPeak
+    }
+
     func setMasterVolume(_ value: Float) {
         engine.mainMixerNode.outputVolume = max(0, min(1, value))
     }
@@ -477,6 +686,14 @@ final class MultiSamplerEngine {
         }
     }
 
+    /// A camada já tem um SoundFont carregado?
+    func hasSound(layer index: Int) -> Bool {
+        guard layers.indices.contains(index) else { return false }
+        routeLock.lock()
+        defer { routeLock.unlock() }
+        return layers[index].hasSound
+    }
+
     // MARK: - Diagnóstico (teste de afinação)
 
     func installCaptureTap() {
@@ -486,6 +703,9 @@ final class MultiSamplerEngine {
             guard let self = self else { return }
             self.captureLock.lock()
             if self.capturing, let channelData = buffer.floatChannelData {
+                if self.captureBuffer.isEmpty {
+                    self.captureStartUptime = ProcessInfo.processInfo.systemUptime - Double(buffer.frameLength) / buffer.format.sampleRate
+                }
                 let frames = Int(buffer.frameLength)
                 let channels = max(1, Int(buffer.format.channelCount))
                 self.captureSampleRate = buffer.format.sampleRate
@@ -512,14 +732,15 @@ final class MultiSamplerEngine {
         captureLock.unlock()
     }
 
-    func endCapture() -> (samples: [Float], sampleRate: Double) {
+    func endCapture() -> (samples: [Float], sampleRate: Double, startUptime: Double) {
         captureLock.lock()
         capturing = false
         let copy = captureBuffer
         let rate = captureSampleRate
+        let start = captureStartUptime
         captureBuffer = []
         captureLock.unlock()
-        return (samples: copy, sampleRate: rate)
+        return (samples: copy, sampleRate: rate, startUptime: start)
     }
 
     /// Toca uma nota "crua" só na camada indicada (sem filtro de teclas/canal e sem transposição).
@@ -538,14 +759,24 @@ final class MultiSamplerEngine {
     /// Remonta o caminho do áudio da camada com só os efeitos que estão em uso.
     /// (Usa barramentos explícitos: o `connect` simples para um mixer criaria uma entrada nova a cada vez.)
     private func updateChain(_ layer: SamplerLayer) {
-        let mask = (layer.needsPitch ? 1 : 0) | (layer.needsEQ ? 2 : 0) | (layer.needsComp ? 4 : 0) | (layer.needsReverb ? 8 : 0)
+        var mask = 0
+        if layer.needsPitch { mask |= 1 }
+        if layer.needsEQ { mask |= 2 }
+        if layer.needsComp { mask |= 4 }
+        if layer.needsReverb { mask |= 8 }
+        if layer.needsEQ8 { mask |= 16 }
+        if layer.needsDrive { mask |= 32 }
+        if layer.needsDelay { mask |= 64 }
         if mask == layer.chainMask { return }
         layer.chainMask = mask
 
         var nodes: [AVAudioNode] = [layer.sampler]
         if layer.needsPitch { nodes.append(layer.timePitch) }
         if layer.needsEQ { nodes.append(layer.eq) }
+        if layer.needsEQ8 { nodes.append(layer.eq8) }
+        if layer.needsDrive { nodes.append(layer.drive) }
         if layer.needsComp { nodes.append(layer.compressor) }
+        if layer.needsDelay { nodes.append(layer.delay) }
         if layer.needsReverb { nodes.append(layer.reverb) }
         nodes.append(layer.mixer)
 
@@ -561,7 +792,7 @@ final class MultiSamplerEngine {
             let gain = layer.envGain
             routeLock.unlock()
             let silent = layer.muted || (anySolo && !layer.soloed)
-            let target: Float = silent ? 0 : layer.volume * gain
+            let target: Float = silent ? 0 : layer.volume * gain * layer.tremGain
             if abs(target - layer.lastAppliedMix) > 0.0005 {
                 layer.mixer.outputVolume = target
                 layer.lastAppliedMix = target
@@ -579,9 +810,13 @@ final class MultiSamplerEngine {
             case .idle:
                 layer.envGain = 1
             case .held:
-                if layer.sustainLevel < 0.999 {
-                    // Sustain: o nível cai até "sustainLevel" em 1,5 s e fica lá.
-                    let k = min(1, Float(now - layer.phaseStart) / 1.5)
+                let elapsed = Float(now - layer.phaseStart)
+                let attack = layer.attackSeconds
+                if attack > 0.001 && elapsed < attack {
+                    layer.envGain = elapsed / attack                  // Attack: sobe de 0 a 1
+                } else if layer.sustainLevel < 0.999 {
+                    // Decay: o nível cai até "sustainLevel" e fica lá.
+                    let k = min(1, (elapsed - max(0, attack)) / max(0.05, layer.decaySeconds))
                     layer.envGain = 1 - (1 - layer.sustainLevel) * k
                 } else {
                     layer.envGain = 1
@@ -602,6 +837,23 @@ final class MultiSamplerEngine {
                 for note in toStop { layer.sampler.stopNote(note, onChannel: 0) }
                 layer.sampler.sendController(120, withValue: 0, onChannel: 0)   // corta o que sobrou
             }
+
+            // LFOs: tremolo (volume) e auto-pan
+            let t = Float(now)
+            if layer.tremOn {
+                let lfo = sin(2 * Float.pi * layer.tremRate * t)
+                layer.tremGain = 1 - layer.tremDepth * (0.5 - 0.5 * lfo)
+            } else if layer.tremGain != 1 {
+                layer.tremGain = 1
+            }
+            if layer.panOn {
+                let lfo = sin(2 * Float.pi * layer.panRate * t)
+                let pan = max(-1, min(1, layer.basePan + layer.panDepth * lfo))
+                if abs(pan - layer.lastAppliedPan) > 0.002 {
+                    layer.mixer.pan = pan
+                    layer.lastAppliedPan = pan
+                }
+            }
         }
         applyMixLevels()
     }
@@ -618,7 +870,7 @@ final class MultiSamplerEngine {
 
         routeLock.lock()
         for layer in layers where layer.accepts(channel: channel, note: note) {
-            let shifted = Int(note) + layer.transpose
+            let shifted = Int(note) + layer.transpose + globalTranspose
             guard shifted >= 0 && shifted <= 127 else { continue }
             let transposed = UInt8(shifted)
 
@@ -633,10 +885,11 @@ final class MultiSamplerEngine {
             } else {
                 layer.pending.remove(transposed)
             }
+            layer.sustained.remove(transposed)   // tecla apertada de novo: volta a ser "segurada"
             if layer.held.isEmpty {
                 layer.phase = .held
                 layer.phaseStart = now
-                layer.envGain = 1
+                layer.envGain = layer.attackSeconds > 0.001 ? 0 : 1
             }
             layer.held.insert(transposed)
             started.append((layer, transposed))
@@ -658,33 +911,69 @@ final class MultiSamplerEngine {
 
         routeLock.lock()
         for layer in layers {
-            let shifted = Int(note) + layer.transpose
+            let shifted = Int(note) + layer.transpose + globalTranspose
             guard shifted >= 0, shifted <= 127 else { continue }
             let transposed = UInt8(shifted)
             guard layer.held.contains(transposed) else { continue }
             layer.held.remove(transposed)
 
-            if layer.releaseSeconds > 0.01 {
-                // Release longo: a nota segue soando e a camada inteira esvanece
-                // quando a última tecla for solta.
-                layer.pending.insert(transposed)
-                if layer.held.isEmpty && layer.phase != .releasing {
-                    layer.phase = .releasing
-                    layer.phaseStart = now
-                    layer.gainAtPhaseStart = layer.envGain
-                }
+            if sustainDown {
+                // Pedal pisado: a nota continua soando até o pedal ser solto (em todas as camadas).
+                layer.sustained.insert(transposed)
             } else {
-                stopped.append((layer, transposed))
-                if layer.held.isEmpty && layer.pending.isEmpty {
-                    layer.phase = .idle
-                    layer.envGain = 1
-                }
+                finishNoteLocked(layer, transposed, now: now, stopped: &stopped)
             }
         }
         routeLock.unlock()
 
         for (layer, transposed) in stopped {
             layer.sampler.stopNote(transposed, onChannel: 0)
+        }
+    }
+
+    /// Pedal de sustain (CC 64 ou o controle aprendido). Vale para todas as camadas.
+    func setSustain(_ down: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        var stopped: [(SamplerLayer, UInt8)] = []
+
+        routeLock.lock()
+        if down == sustainDown {
+            routeLock.unlock()
+            return
+        }
+        sustainDown = down
+        if !down {
+            for layer in layers {
+                let notes = layer.sustained.subtracting(layer.held)
+                layer.sustained.removeAll()
+                for note in notes {
+                    finishNoteLocked(layer, note, now: now, stopped: &stopped)
+                }
+            }
+        }
+        routeLock.unlock()
+
+        for (layer, note) in stopped {
+            layer.sampler.stopNote(note, onChannel: 0)
+        }
+    }
+
+    /// Chamar com routeLock travado: encerra uma nota solta, respeitando o Release da camada.
+    private func finishNoteLocked(_ layer: SamplerLayer, _ note: UInt8, now: TimeInterval,
+                                  stopped: inout [(SamplerLayer, UInt8)]) {
+        if layer.releaseSeconds > 0.01 {
+            layer.pending.insert(note)
+            if layer.held.isEmpty && layer.sustained.isEmpty && layer.phase != .releasing {
+                layer.phase = .releasing
+                layer.phaseStart = now
+                layer.gainAtPhaseStart = layer.envGain
+            }
+        } else {
+            stopped.append((layer, note))
+            if layer.held.isEmpty && layer.pending.isEmpty && layer.sustained.isEmpty {
+                layer.phase = .idle
+                layer.envGain = 1
+            }
         }
     }
 
@@ -706,14 +995,16 @@ final class MultiSamplerEngine {
         }
     }
 
-    /// Panic: All Notes Off + All Sound Off + solta pedal em todas as camadas.
+    /// Panic: All Notes Off + All Sound Off + solta o pedal em todas as camadas.
     func panic() {
         var everything: [(SamplerLayer, [UInt8])] = []
         routeLock.lock()
+        sustainDown = false
         for layer in layers {
-            everything.append((layer, Array(layer.held.union(layer.pending))))
+            everything.append((layer, Array(layer.held.union(layer.pending).union(layer.sustained))))
             layer.held.removeAll()
             layer.pending.removeAll()
+            layer.sustained.removeAll()
             layer.phase = .idle
             layer.envGain = 1
         }

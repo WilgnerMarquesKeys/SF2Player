@@ -44,7 +44,7 @@ final class PerformanceMonitor {
         onUpdate?(text, tip)
     }
 
-    private static func cpuSeconds() -> Double {
+    static func cpuSeconds() -> Double {
         var usage = rusage()
         getrusage(RUSAGE_SELF, &usage)
         let user = Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1_000_000
@@ -52,7 +52,7 @@ final class PerformanceMonitor {
         return user + system
     }
 
-    private static func residentBytes() -> UInt64 {
+    static func residentBytes() -> UInt64 {
         var info = mach_task_basic_info()
         var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
         let status = withUnsafeMutablePointer(to: &info) { pointer in

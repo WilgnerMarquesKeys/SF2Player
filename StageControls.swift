@@ -342,8 +342,12 @@ final class KnobGroup: NSView {
     let knob = SLKnob()
     private let captionLabel: NSTextField
     private let valueLabel = Theme.label("", size: 11, bold: true, color: Stage.accent)
-    var format: (Double) -> String = { String(format: "%.0f%%", $0 * 100) } { didSet { refresh() } }
+    var format: (Double) -> String = KnobGroup.defaultFormat { didSet { refresh() } }
     var onChange: ((Double) -> Void)?
+
+    private static func defaultFormat(_ value: Double) -> String {
+        return String(format: "%.0f%%", value * 100)
+    }
 
     init(caption: String, size: CGFloat = 54, defaultValue: Double = 0.5) {
         captionLabel = Theme.label(caption.uppercased(), size: 9, bold: true, color: Stage.dim)

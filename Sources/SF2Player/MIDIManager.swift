@@ -10,6 +10,8 @@ final class MIDIManager {
     var onNoteOff: ((Int, UInt8) -> Void)?
     var onControlChange: ((Int, UInt8, UInt8) -> Void)?
     var onPitchBend: ((Int, UInt16) -> Void)?
+    /// Texto de cada mensagem recebida (para diagnosticar teclado e pedal).
+    var onMessage: ((String) -> Void)?
     var onDevicesChanged: (([String]) -> Void)?
 
     private var client = MIDIClientRef()
@@ -126,6 +128,21 @@ final class MIDIManager {
             let d1 = bytes[i + 1]
             let d2: UInt8 = (dataLength == 2) ? bytes[i + 2] : 0
             i += 1 + dataLength
+
+            if let report = onMessage {
+                switch kind {
+                case 0x90:
+                    report(d2 > 0 ? "Nota \(d1) ligada, vel \(d2) (canal \(channel))" : "Nota \(d1) solta (canal \(channel))")
+                case 0x80:
+                    report("Nota \(d1) solta (canal \(channel))")
+                case 0xB0:
+                    report("CC \(d1) = \(d2) (canal \(channel))")
+                case 0xC0:
+                    report("Program Change \(d1) (canal \(channel))")
+                default:
+                    break
+                }
+            }
 
             switch kind {
             case 0x90:

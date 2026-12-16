@@ -87,7 +87,7 @@ class EditorTabBase: NSView {
     weak var host: TimbreEditorHost?
     var layerIndex = 0
 
-    var layer: LayerState {
+    var current: LayerState {
         return host?.editorLayer(layerIndex) ?? LayerState()
     }
 

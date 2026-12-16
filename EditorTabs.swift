@@ -10,7 +10,7 @@ final class EnvelopeCurveView: NSView {
     var attack = 0.0 { didSet { needsDisplay = true } }      // s
     var decay = 1.5 { didSet { needsDisplay = true } }       // s
     var sustain = 1.0 { didSet { needsDisplay = true } }     // 0...1
-    var release = 0.0 { didSet { needsDisplay = true } }     // s
+    var releaseTime = 0.0 { didSet { needsDisplay = true } }  // s
 
     override func draw(_ dirtyRect: NSRect) {
         Theme.rgb(0x07121F).setFill()
@@ -21,7 +21,7 @@ final class EnvelopeCurveView: NSView {
         let hold = 1.0
         let a = max(0.05, attack)
         let d = sustain < 0.999 ? max(0.05, decay) : 0.05
-        let r = max(0.05, release)
+        let r = max(0.05, releaseTime)
         let total = a + d + hold + r
         func x(_ time: Double) -> CGFloat { return area.minX + CGFloat(time / total) * area.width }
         func y(_ level: Double) -> CGFloat { return area.minY + CGFloat(level) * area.height }
@@ -124,7 +124,7 @@ final class EnvelopeTabView: EditorTabBase {
     }
 
     override func reload() {
-        let state = layer
+        let state = current
         attackKnob.setValue(state.fx("attack"))
         decayKnob.setValue(state.fx("decay"))
         sustainKnob.setValue(state.sustain)
@@ -132,7 +132,7 @@ final class EnvelopeTabView: EditorTabBase {
         curve.attack = FXMap.attackSeconds(state.fx("attack"))
         curve.decay = FXMap.decaySeconds(state.fx("decay"))
         curve.sustain = state.sustain
-        curve.release = SoundParam.releaseSeconds(state.release)
+        curve.releaseTime = SoundParam.releaseSeconds(state.release)
     }
 }
 
@@ -209,7 +209,7 @@ final class CompressorTabView: EditorTabBase {
     }
 
     override func reload() {
-        let state = layer
+        let state = current
         onButton.isOn = state.fx("comp.on") > 0.5
         thresholdKnob.setValue(state.fx("comp.threshold"))
         headroomKnob.setValue(state.fx("comp.headroom"))
@@ -321,7 +321,7 @@ final class FXTabView: EditorTabBase {
     }
 
     override func reload() {
-        let state = layer
+        let state = current
         for (key, button) in onButtons { button.isOn = state.fx(key) > 0.5 }
         for (key, group) in knobs { group.setValue(state.fx(key)) }
     }
@@ -378,7 +378,7 @@ final class ReverbTabView: EditorTabBase {
     }
 
     override func reload() {
-        let state = layer
+        let state = current
         typePopup.selectItem(at: max(0, min(6, state.reverbType ?? 4)))
         mixKnob.setValue(state.reverb)
     }
@@ -452,7 +452,7 @@ final class GeneralTabView: EditorTabBase, NSTextFieldDelegate {
     }
 
     override func reload() {
-        let state = layer
+        let state = current
         nameField.stringValue = state.title ?? ""
         macroPopup.selectItem(at: state.macroParam(forLayer: layerIndex).rawValue)
 

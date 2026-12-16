@@ -29,7 +29,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let bluetoothButton = ToggleButton(title: "Bluetooth…")
 
     // MARK: - Interface: mixer
-    private var strips: [ChannelStripView] = []
+    private var strips: [ChannelStripView] = []                 // colunas antigas (não aparecem mais)
+    private var stageView: StageMainView?
+    private var stageColumns: [StageColumnView] = []
+    private var layerUIs: [LayerStripUI] {
+        return stageColumns.isEmpty ? strips.map { $0 as LayerStripUI } : stageColumns.map { $0 as LayerStripUI }
+    }
+    private var detailPanelView: PanelView?
+    private var masterPanelView: PanelView?
+    private var legacyRoot: NSView?
+    private var editorController: TimbreEditorWindowController?
+    private var globalWindow: NSWindow?
+    private var stageLearnButton: SLButton?
+    private var meterTimer: Timer?
+    private var currentSet = SetFile.new()
+    private var globalSemitones = 0
+    private var globalOctaves = 0
+    private var menuHolder: [MenuAction] = []
     private let masterFader = FaderView()
     private let gainKnob = KnobView()
     private let masterValueLabel = Theme.label("80%", size: 10)
@@ -68,6 +84,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let gearButton = IconButton(kind: .gear, size: 30)
     private let perfLabel = Theme.label("", size: 11, color: Theme.textDim)
     private let monitor = PerformanceMonitor()
+    private let pedalConfig = PedalConfig()
+    private var pedalDown = false
+    private var pedalLearning = false
+    private var lastMidiMessage = "—"
+    private let pedalLabel = Theme.label("Pedal ○ solto", size: 11, color: Theme.textDim)
+    private let pedalButton = ToggleButton(title: "Pedal…")
+    private var pedalController: PedalWindowController?
+    private let testLayersButton = ToggleButton(title: "Testar camadas")
+    private var layerTestRunner: LayerTestRunner?
     private var settingsController: SettingsWindowController?
 
     // MARK: - Interface: rodapé
@@ -81,19 +106,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - Inicialização
 
     init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 760),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered,
                               defer: false)
         window.title = "Céu na Terra"
-        window.minSize = NSSize(width: 1080, height: 700)
+        window.minSize = NSSize(width: 1120, height: 660)
         window.appearance = NSAppearance(named: .darkAqua)
-        window.contentView = BackgroundView()
+        window.contentView = StageBackgroundView()
         window.center()
         super.init(window: window)
         window.delegate = self
 
         buildUI()
+        buildStageUI()
         wireEvents()
         startServices()
     }
@@ -111,6 +137,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         isShutDown = true
         PerformanceStore.save(state, key: "session.last")
         monitor.stop()
+        meterTimer?.invalidate()
         midi.stop()
         audio.stop()
     }
@@ -183,7 +210,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         clearMapButton.onClick = { [weak self] in self?.confirmClearMappings() }
         bluetoothButton.preferredSize = NSSize(width: 92, height: 26)
         bluetoothButton.onClick = { [weak self] in self?.showBluetoothMIDI() }
-        let midiRow = hstack([learnButton, clearMapButton, bluetoothButton], spacing: 6)
+        pedalButton.preferredSize = NSSize(width: 70, height: 26)
+        pedalButton.onClick = { [weak self] in self?.showPedalWindow() }
+        let midiRow = hstack([learnButton, clearMapButton, bluetoothButton, pedalButton], spacing: 6)
 
         var memoryViews: [NSView] = [Theme.label("MEMÓRIA", size: 10, bold: true, color: Theme.textDim)]
         for n in 1...4 {
@@ -215,9 +244,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             strip.onLearn = { [weak self] target in self?.handleLearnClick(target) }
             strips.append(strip)
         }
-        strips[0].isSelected = true
+        layerUIs[0].isSelected = true
 
         let masterPanel = makeMasterPanel()
+        masterPanelView = masterPanel
         var stripViews: [NSView] = strips
         stripViews.append(masterPanel)
         let stripsRow = NSStackView(views: stripViews)
@@ -232,6 +262,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let detail = PanelView()
         detail.fillColor = Theme.panelMid
         detail.cornerRadius = 10
+        detailPanelView = detail
 
         fixWidth(fileLabel, 130)
         loadButton.preferredSize = NSSize(width: 130, height: 26)
@@ -311,7 +342,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         fixWidth(velocityLabel, 28)
         let velocityGroup = hstack([Theme.label("Velocity", size: 11, color: Theme.textDim), velocityLabel, velocityStepper], spacing: 4)
         perfLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(rawValue: 900), for: .horizontal)
-        let bottomRow = hstack([velocityGroup, octaveDownButton, octaveLabel, octaveUpButton, midiLabel, statusLabel, perfLabel], spacing: 10)
+        let bottomRow = hstack([velocityGroup, octaveDownButton, octaveLabel, octaveUpButton, midiLabel, pedalLabel, statusLabel, perfLabel], spacing: 10)
 
         // ---------- Montagem ----------
         let rows: [NSView] = [topBar, stripsRow, detail, keyboard, bottomRow]
@@ -321,6 +352,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         root.spacing = 10
         root.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(root)
+        legacyRoot = root
         NSLayoutConstraint.activate([
             root.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
             root.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
@@ -431,7 +463,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         testPitchButton.onClick = { [weak self] in self?.runPitchTest() }
         testEQButton.preferredSize = NSSize(width: 124, height: 26)
         testEQButton.onClick = { [weak self] in self?.runEQTest() }
-        columns.append(column("Diagnóstico", vstack([testPitchButton, testEQButton], spacing: 4)))
+        testLayersButton.onClick = { [weak self] in self?.runLayerTest() }
+        for button in [testPitchButton, testEQButton, testLayersButton] {
+            button.preferredSize = NSSize(width: 124, height: 22)
+        }
+        columns.append(column("Diagnóstico", vstack([testPitchButton, testEQButton, testLayersButton], spacing: 3)))
 
         let row = NSStackView(views: columns)
         row.orientation = .horizontal
@@ -449,7 +485,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         for index in indices {
             state.layers[index].set(param, value)
             pushSoundParams(index)
-            strips[index].update(from: state.layers[index])
+            layerUIs[index].update(from: state.layers[index])
         }
         refreshSoundKnobs()
     }
@@ -484,6 +520,573 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             state.layers[index].pitchShift = semitones
             audio.setPitchShift(semitones: semitones, layer: index)
         }
+    }
+
+    // MARK: - Pedal de sustain
+
+    private func showPedalWindow() {
+        if pedalController == nil {
+            let controller = PedalWindowController(config: pedalConfig)
+            controller.onLearn = { [weak self] in self?.beginPedalLearning() }
+            controller.onInvertChanged = { [weak self] in self?.refreshPedalWindow() }
+            pedalController = controller
+        }
+        refreshPedalWindow()
+        pedalController?.showWindow(nil)
+        pedalController?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func beginPedalLearning() {
+        pedalLearning = true
+        refreshPedalWindow()
+        setStatus("Pise o pedal agora para o app aprender qual controle ele envia.")
+    }
+
+    private func pedalLearned(controller: Int) {
+        guard pedalLearning else { return }
+        pedalLearning = false
+        pedalConfig.controller = controller
+        refreshPedalWindow()
+        setStatus("Pedal aprendido: CC \(controller). Pise e solte para conferir.")
+    }
+
+    private func pedalStateChanged(_ down: Bool) {
+        pedalDown = down
+        pedalLabel.stringValue = down ? "Pedal ● pisado" : "Pedal ○ solto"
+        pedalLabel.textColor = down ? Theme.cyan : Theme.textDim
+        refreshPedalWindow()
+    }
+
+    private func refreshPedalWindow() {
+        pedalController?.update(down: pedalDown, learning: pedalLearning, lastMessage: lastMidiMessage)
+    }
+
+    // MARK: - Teste das camadas (diagnóstico)
+
+    private func runLayerTest() {
+        guard !testRunning else { return }
+        guard state.masterVolume > 0.05 else {
+            setStatus("O volume master está zerado. Aumente-o para testar as camadas.")
+            return
+        }
+        var loaded: [(index: Int, name: String)] = []
+        for (index, layer) in state.layers.enumerated() where audio.hasSound(layer: index) {
+            loaded.append((index: index, name: layer.presetName))
+        }
+        guard !loaded.isEmpty else {
+            setStatus("Nenhuma camada tem som carregado ainda. Espere aparecer \"pronta\" na barra de baixo.")
+            return
+        }
+        try? audio.start()
+        testRunning = true
+        keyboard.releaseAll()
+        audio.panic()
+        keyboard.clearVisual()
+        setStatus("Testando as camadas… leva cerca de \(loaded.count * 6 + 4) s. Não toque no teclado.")
+
+        let layerStates = state.layers
+        let runner = LayerTestRunner(
+            audio: audio,
+            layers: loaded,
+            progress: { [weak self] text in self?.setStatus(text) },
+            completion: { [weak self] results, chord in
+                guard let self = self else { return }
+                self.testRunning = false
+                self.layerTestRunner = nil
+                let report = LayerTestReport.make(results: results, chord: chord, states: layerStates)
+                self.setStatus("Teste das camadas concluído.")
+                self.showReport(report, title: "Relatório das camadas")
+            })
+        layerTestRunner = runner
+        runner.start()
+    }
+
+
+    // MARK: - Tela principal estilo StageLab
+
+    /// Remove as restrições de layout que ligavam uma peça ao layout antigo (antes de mudá-la de lugar).
+    private func detachFromLegacyLayout(_ view: NSView) {
+        var ancestor = view.superview
+        while let current = ancestor {
+            for constraint in current.constraints where constraint.firstItem === view || constraint.secondItem === view {
+                constraint.isActive = false
+            }
+            ancestor = current.superview
+        }
+    }
+
+    private func buildStageUI() {
+        guard let content = window?.contentView else { return }
+
+        // peças do layout antigo que continuam em uso: reaproveitadas em outros lugares
+        for view in [keyboard, statusLabel, midiLabel, pedalLabel, perfLabel] as [NSView] { detachFromLegacyLayout(view) }
+        if let panel = detailPanelView { detachFromLegacyLayout(panel) }
+        if let panel = masterPanelView { detachFromLegacyLayout(panel) }
+        legacyRoot?.removeFromSuperview()
+
+        let stage = StageMainView(layerCount: layerCount)
+        stage.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(stage)
+        NSLayoutConstraint.activate([
+            stage.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stage.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stage.topAnchor.constraint(equalTo: content.topAnchor),
+            stage.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+        ])
+        stageView = stage
+        stageColumns = stage.columns
+
+        for column in stage.columns {
+            column.onSelect = { [weak self] index in self?.selectLayer(index) }
+            column.onMacro = { [weak self] index, value in self?.macroChanged(index, value) }
+            column.onPower = { [weak self] index, on in self?.powerChanged(index, on) }
+            column.onVolume = { [weak self] index, value in
+                self?.layerVolumeChanged(index, value)
+                self?.editorController?.refresh()
+            }
+            column.onOpenEditor = { [weak self] index in self?.openEditor(layer: index) }
+            column.onLearn = { [weak self] target in self?.handleLearnClick(target) }
+        }
+        stage.columns[0].isSelected = true
+
+        stage.gearButton.onClick = { [weak self] in self?.showGearMenu() }
+        stage.gearButton.toolTip = "Configurações"
+        stage.onTranspose = { [weak self] delta in self?.changeTranspose(by: delta) }
+        stage.onOctave = { [weak self] delta in self?.changeOctave(by: delta) }
+        stage.saveButton.onClick = { [weak self] in self?.saveSetAs() }
+        stage.overwriteButton.onClick = { [weak self] in self?.overwriteSet() }
+        stage.setMinus.onClick = { [weak self] in self?.stepSet(-1) }
+        stage.setPlus.onClick = { [weak self] in self?.stepSet(1) }
+        stage.onScene = { [weak self] index in self?.selectScene(index) }
+        stage.setBar.onKeyClick = { [weak self] in self?.chooseSetKey() }
+
+        // teclado virtual numa gaveta (escondida por padrão)
+        keyboard.removeFromSuperview()
+        keyboard.translatesAutoresizingMaskIntoConstraints = false
+        stage.keyboardHost.addSubview(keyboard)
+        NSLayoutConstraint.activate([
+            keyboard.leadingAnchor.constraint(equalTo: stage.keyboardHost.leadingAnchor),
+            keyboard.trailingAnchor.constraint(equalTo: stage.keyboardHost.trailingAnchor),
+            keyboard.topAnchor.constraint(equalTo: stage.keyboardHost.topAnchor, constant: 3)
+        ])
+
+        // rodapé: botões pequenos + avisos
+        let keyboardToggle = SLButton(title: "Teclado", size: NSSize(width: 74, height: 24))
+        keyboardToggle.isToggle = true
+        keyboardToggle.onToggle = { [weak self] on in
+            self?.stageView?.keyboardHost.isHidden = !on
+            if on { self?.focusKeyboard() }
+        }
+        let learnToggle = SLButton(title: "MIDI Learn", size: NSSize(width: 84, height: 24))
+        learnToggle.isToggle = true
+        learnToggle.onColor = Stage.amber
+        learnToggle.onToggle = { [weak self] on in self?.setLearnMode(on) }
+        stageLearnButton = learnToggle
+        let panicStage = SLButton(title: "Panic", size: NSSize(width: 60, height: 24))
+        panicStage.textColor = Theme.rgb(0xFF8A8A)
+        panicStage.onClick = { [weak self] in self?.panicAction(nil) }
+        for button in [keyboardToggle, learnToggle, panicStage] {
+            button.fontSize = 10
+            button.cornerRadius = 6
+            stage.footerStack.addArrangedSubview(button)
+        }
+        for label in [statusLabel, midiLabel, pedalLabel, perfLabel] {
+            label.textColor = Stage.dim
+            stage.footerStack.addArrangedSubview(label)
+        }
+        stage.setTranspose(0, octave: 0)
+    }
+
+    private func startMeterTimer() {
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            for (index, column) in self.stageColumns.enumerated() {
+                column.setMeter(self.audio.layerPeak(index))
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        meterTimer = timer
+    }
+
+    /// Knob da tela principal: controla o parâmetro escolhido para a camada.
+    private func macroChanged(_ index: Int, _ value: Double) {
+        guard index >= 0, index < layerCount else { return }
+        let param = state.layers[index].macroParam(forLayer: index)
+        state.layers[index].set(param, value)
+        pushSoundParams(index)
+        layerUIs[index].update(from: state.layers[index])
+        if index == selected { refreshSoundKnobs() }
+        editorController?.refresh()
+    }
+
+    /// Botão de energia: ligado = camada soando (o contrário de "muda").
+    private func powerChanged(_ index: Int, _ on: Bool) {
+        layerMuteChanged(index, !on)
+        layerUIs[index].update(from: state.layers[index])
+    }
+
+    /// Empurra para o motor o que o editor de timbre controla (EQ de 8 bandas, envelope, compressor e efeitos).
+    private func pushExtras(_ index: Int) {
+        let layer = state.layers[index]
+        audio.setEQBands(layer.eqBandList, layer: index)
+        audio.setEnvelopeShape(attack: Float(FXMap.attackSeconds(layer.fx("attack"))),
+                               decay: Float(FXMap.decaySeconds(layer.fx("decay"))), layer: index)
+        audio.setCompressorEditor(on: layer.fx("comp.on") > 0.5,
+                                  threshold: Float(FXMap.compThreshold(layer.fx("comp.threshold"))),
+                                  headroom: Float(FXMap.compHeadroom(layer.fx("comp.headroom"))),
+                                  attack: Float(FXMap.compAttack(layer.fx("comp.attack"))),
+                                  release: Float(FXMap.compRelease(layer.fx("comp.release"))),
+                                  gain: Float(FXMap.compGain(layer.fx("comp.gain"))),
+                                  layer: index)
+        audio.setDelay(on: layer.fx("delay.on") > 0.5,
+                       time: Float(FXMap.delayTime(layer.fx("delay.time"))),
+                       feedback: Float(FXMap.delayFeedback(layer.fx("delay.feedback"))),
+                       mix: Float(layer.fx("delay.mix") * 100), layer: index)
+        audio.setDrive(on: layer.fx("drive.on") > 0.5,
+                       preGain: Float(FXMap.driveGain(layer.fx("drive.amount"))),
+                       mix: Float(layer.fx("drive.mix") * 100), layer: index)
+        audio.setTremolo(on: layer.fx("trem.on") > 0.5,
+                         rate: Float(FXMap.lfoRate(layer.fx("trem.rate"))),
+                         depth: Float(layer.fx("trem.depth")), layer: index)
+        audio.setAutoPan(on: layer.fx("pan.on") > 0.5,
+                         rate: Float(FXMap.lfoRate(layer.fx("pan.rate"))),
+                         depth: Float(layer.fx("pan.depth")), layer: index)
+    }
+
+    // MARK: - Editor de timbre
+
+    private func openEditor(layer index: Int) {
+        selectLayer(index)
+        if let editor = editorController {
+            editor.show(layer: index)
+        } else {
+            editorController = TimbreEditorWindowController(host: self, layerIndex: index)
+        }
+        editorController?.showWindow(nil)
+        editorController?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: - Transpose e oitava (tela principal)
+
+    private func changeTranspose(by delta: Int) {
+        globalSemitones = max(-12, min(12, globalSemitones + delta))
+        applyGlobalTranspose()
+    }
+
+    private func changeOctave(by delta: Int) {
+        globalOctaves = max(-3, min(3, globalOctaves + delta))
+        applyGlobalTranspose()
+    }
+
+    private func resetTranspose() {
+        globalSemitones = 0
+        globalOctaves = 0
+        applyGlobalTranspose()
+    }
+
+    private func applyGlobalTranspose() {
+        keyboard.releaseAll()
+        keyboard.clearVisual()
+        audio.setGlobalTranspose(globalSemitones + 12 * globalOctaves)
+        stageView?.setTranspose(globalSemitones, octave: globalOctaves)
+        state.globalTranspose = globalSemitones
+        state.globalOctave = globalOctaves
+    }
+
+    // MARK: - Sets
+
+    private func updateStageSetInfo() {
+        stageView?.setSetInfo(name: currentSet.name, key: currentSet.key)
+        stageView?.setActiveScene(currentSet.active)
+    }
+
+    private func promptText(title: String, message: String, initial: String, button: String,
+                            completion: @escaping (String) -> Void) {
+        guard let window = window else { return }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancelar")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = initial
+        alert.accessoryView = field
+        alert.beginSheetModal(for: window) { response in
+            guard response == .alertFirstButtonReturn else { return }
+            let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { completion(text) }
+        }
+    }
+
+    private func writeCurrentSet(message: String) {
+        while currentSet.variations.count < 4 { currentSet.variations.append(nil) }
+        currentSet.active = max(0, min(3, currentSet.active))
+        currentSet.variations[currentSet.active] = state
+        do {
+            try SetStore.save(currentSet)
+            UserDefaults.standard.set(currentSet.name, forKey: "set.last")
+            setStatus(message)
+        } catch {
+            showError("Não foi possível salvar o set", detail: error.localizedDescription)
+        }
+        updateStageSetInfo()
+    }
+
+    private func saveSetAs() {
+        promptText(title: "Salvar set", message: "Dê um nome para este set (ex.: Set Igreja).",
+                   initial: currentSet.name, button: "Salvar") { [weak self] name in
+            guard let self = self else { return }
+            self.currentSet.name = name
+            self.writeCurrentSet(message: "Set “\(name)” salvo.")
+        }
+    }
+
+    private func overwriteSet() {
+        if SetStore.exists(currentSet.name) {
+            writeCurrentSet(message: "Set “\(currentSet.name)” sobrescrito (variação \(currentSet.active + 1)).")
+        } else {
+            saveSetAs()
+        }
+    }
+
+    private func openSet(named name: String) {
+        guard let loaded = SetStore.load(name) else {
+            setStatus("Não foi possível abrir o set “\(name)”.")
+            return
+        }
+        currentSet = loaded
+        UserDefaults.standard.set(name, forKey: "set.last")
+        let slot = loaded.variations.indices.contains(loaded.active) ? loaded.variations[loaded.active] : nil
+        if let target = slot ?? loaded.variations.compactMap({ $0 }).first {
+            keyboard.releaseAll()
+            audio.panic()
+            keyboard.clearVisual()
+            applyState(target)
+        }
+        updateStageSetInfo()
+        setStatus("Set “\(name)” aberto.")
+    }
+
+    private func stepSet(_ delta: Int) {
+        let names = SetStore.names()
+        guard !names.isEmpty else {
+            setStatus("Nenhum set salvo ainda. Use Salvar para criar o primeiro.")
+            return
+        }
+        let current = names.firstIndex(of: currentSet.name) ?? (delta > 0 ? -1 : names.count)
+        let next = ((current + delta) % names.count + names.count) % names.count
+        openSet(named: names[next])
+    }
+
+    private func newSet() {
+        currentSet = SetFile.new()
+        updateStageSetInfo()
+        setStatus("Novo set. O som atual foi mantido; use Salvar para guardar.")
+    }
+
+    private func deleteCurrentSet() {
+        guard let window = window, SetStore.exists(currentSet.name) else {
+            setStatus("O set atual ainda não foi salvo.")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Apagar o set “\(currentSet.name)”?"
+        alert.informativeText = "Isso remove o arquivo do set e as 4 variações dele. Não dá para desfazer."
+        alert.addButton(withTitle: "Apagar")
+        alert.addButton(withTitle: "Cancelar")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self = self else { return }
+            SetStore.delete(self.currentSet.name)
+            self.currentSet = SetFile.new()
+            self.updateStageSetInfo()
+            self.setStatus("Set apagado.")
+        }
+    }
+
+    private func selectScene(_ index: Int) {
+        guard index >= 0, index < 4 else { return }
+        while currentSet.variations.count < 4 { currentSet.variations.append(nil) }
+        // guarda o que está na tela na variação que estava ativa (só em memória; Sobrescrever grava no arquivo)
+        currentSet.variations[currentSet.active] = state
+        currentSet.active = index
+        if let target = currentSet.variations[index] {
+            keyboard.releaseAll()
+            audio.panic()
+            keyboard.clearVisual()
+            applyState(target)
+            setStatus("Variação \(index + 1) carregada.")
+        } else {
+            setStatus("Variação \(index + 1) vazia: monte o som e use Sobrescrever para guardá-lo aqui.")
+        }
+        stageView?.setActiveScene(index)
+    }
+
+    private func chooseSetKey() {
+        guard let stage = stageView else { return }
+        let menu = NSMenu(title: "Tonalidade")
+        menu.appearance = NSAppearance(named: .darkAqua)
+        for key in ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] {
+            let item = menuItem(key) { [weak self] in
+                self?.currentSet.key = key
+                self?.updateStageSetInfo()
+            }
+            item.state = (key == currentSet.key) ? .on : .off
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: stage.setBar.keyLabel.bounds.height), in: stage.setBar.keyLabel)
+    }
+
+    // MARK: - Menu da engrenagem
+
+    private func menuItem(_ title: String, key: String = "", _ action: @escaping () -> Void) -> NSMenuItem {
+        let holder = MenuAction(action)
+        menuHolder.append(holder)
+        let item = NSMenuItem(title: title, action: #selector(runMenuAction(_:)), keyEquivalent: key)
+        item.target = self
+        item.representedObject = holder
+        return item
+    }
+
+    @objc private func runMenuAction(_ sender: NSMenuItem) {
+        (sender.representedObject as? MenuAction)?.run()
+    }
+
+    private func addSubmenu(_ title: String, to menu: NSMenu, _ build: (NSMenu) -> Void) {
+        let submenu = NSMenu(title: title)
+        submenu.autoenablesItems = false
+        submenu.appearance = NSAppearance(named: .darkAqua)
+        build(submenu)
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.submenu = submenu
+        menu.addItem(item)
+    }
+
+    private func showGearMenu() {
+        guard let stage = stageView else { return }
+        menuHolder.removeAll()
+        let menu = NSMenu(title: "Céu na Terra")
+        menu.autoenablesItems = false
+        menu.appearance = NSAppearance(named: .darkAqua)
+
+        addSubmenu("Global", to: menu) { global in
+            global.addItem(menuItem("Volume master e ganho…") { [weak self] in self?.showGlobalWindow() })
+            global.addItem(menuItem("Zerar transposição e oitava") { [weak self] in self?.resetTranspose() })
+            global.addItem(menuItem("Panic (silenciar tudo)") { [weak self] in self?.panicAction(nil) })
+        }
+        addSubmenu("Áudio e MIDI", to: menu) { sub in
+            sub.addItem(menuItem("Placa de áudio, bits e latência…") { [weak self] in self?.showSettings() })
+            sub.addItem(menuItem("MIDI Learn (ligar/desligar)") { [weak self] in
+                guard let self = self else { return }
+                self.setLearnMode(!self.learnMode)
+            })
+            sub.addItem(menuItem("Limpar mapeamentos MIDI…") { [weak self] in self?.confirmClearMappings() })
+            sub.addItem(menuItem("Teclado Bluetooth MIDI…") { [weak self] in self?.showBluetoothMIDI() })
+            sub.addItem(menuItem("Pedal de sustain…") { [weak self] in self?.showPedalWindow() })
+        }
+        addSubmenu("Samples", to: menu) { sub in
+            self.addSubmenu("Carregar SoundFont na camada", to: sub) { layers in
+                for index in 0..<self.layerCount {
+                    layers.addItem(self.menuItem("Camada \(index + 1)") { [weak self] in
+                        self?.selectLayer(index)
+                        self?.openSoundFont(nil)
+                    })
+                }
+            }
+            sub.addItem(menuItem("Memória usada pelos SoundFonts…") { [weak self] in
+                guard let self = self else { return }
+                let gb = Double(self.soundMemoryBytes()) / 1_073_741_824
+                let ram = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+                self.showReport(String(format: "Os SoundFonts das camadas somam %.2f GB.\nEste Mac tem %.0f GB de RAM.\n\nCada camada guarda a própria cópia do SoundFont na memória. Se a soma passar de metade da RAM, o som pode atrasar.", gb, ram),
+                                title: "Memória dos samples")
+            })
+        }
+        addSubmenu("Sets", to: menu) { sub in
+            sub.addItem(menuItem("Novo set") { [weak self] in self?.newSet() })
+            sub.addItem(menuItem("Salvar set…") { [weak self] in self?.saveSetAs() })
+            sub.addItem(menuItem("Sobrescrever set") { [weak self] in self?.overwriteSet() })
+            sub.addItem(NSMenuItem.separator())
+            self.addSubmenu("Abrir", to: sub) { list in
+                let names = SetStore.names()
+                if names.isEmpty {
+                    let empty = NSMenuItem(title: "(nenhum set salvo)", action: nil, keyEquivalent: "")
+                    empty.isEnabled = false
+                    list.addItem(empty)
+                }
+                for name in names {
+                    list.addItem(self.menuItem(name) { [weak self] in self?.openSet(named: name) })
+                }
+            }
+            sub.addItem(menuItem("Apagar set atual…") { [weak self] in self?.deleteCurrentSet() })
+        }
+        addSubmenu("Diagnóstico", to: menu) { sub in
+            sub.addItem(menuItem("Testar afinação") { [weak self] in self?.runPitchTest() })
+            sub.addItem(menuItem("Testar EQ") { [weak self] in self?.runEQTest() })
+            sub.addItem(menuItem("Testar camadas") { [weak self] in self?.runLayerTest() })
+        }
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(menuItem("Guia do Céu na Terra") { [weak self] in self?.showGuide() })
+        let videos = NSMenuItem(title: "Videoaulas (em breve)", action: nil, keyEquivalent: "")
+        videos.isEnabled = false
+        menu.addItem(videos)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: stage.gearButton.bounds.height), in: stage.gearButton)
+    }
+
+    private func showGlobalWindow() {
+        if globalWindow == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 230, height: 430),
+                                  styleMask: [.titled, .closable],
+                                  backing: .buffered,
+                                  defer: false)
+            window.title = "Global"
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.contentView = BackgroundView()
+            window.isReleasedWhenClosed = false
+            if let panel = masterPanelView, let content = window.contentView {
+                panel.removeFromSuperview()
+                panel.translatesAutoresizingMaskIntoConstraints = false
+                content.addSubview(panel)
+                NSLayoutConstraint.activate([
+                    panel.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+                    panel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+                    panel.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
+                    panel.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16)
+                ])
+            }
+            window.center()
+            globalWindow = window
+        }
+        globalWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    private func showGuide() {
+        let text = """
+        GUIA DO CÉU NA TERRA
+
+        TELA PRINCIPAL
+        • Cada coluna é um timbre (até 8). O knob de cima controla o parâmetro escrito embaixo dele (Cutoff, Release, Compressor, Reverb, Sustain, Low, Mid ou High).
+        • O botão de energia liga e desliga o timbre. O fader é o volume e a barra verde mostra o nível.
+        • Clique no nome do timbre para abrir o Editor de timbre.
+        • Transpose e Oitava mudam todos os timbres de uma vez.
+
+        SETS
+        • Salvar cria um set novo; Sobrescrever atualiza o set atual.
+        • Set − e Set + passam de um set salvo para o outro.
+        • Os 4 botões abaixo da barra do set são as variações do set (o LED mostra a ativa).
+        • Clique na letra à direita da barra para escolher a tonalidade.
+
+        EDITOR DE TIMBRE
+        • EQUALIZER: 8 bandas. Arraste os pontos no gráfico; role o mouse para mudar o Q.
+        • ENVELOPE: attack, decay, sustain e release (valem para a camada inteira).
+        • COMPRESSOR, FX e REVERB: efeitos individuais por timbre.
+        • GERAL: SoundFont, timbre, faixa de teclas, canal MIDI, transposição e nome.
+
+        MIDI
+        • Ligue MIDI Learn no rodapé, clique num knob, fader ou botão e mexa no controle do teclado.
+        • Pedal de sustain: menu da engrenagem > Áudio e MIDI > Pedal de sustain.
+        • Teclado do computador: botão Teclado no rodapé (A W S E D F T G Y H U J K O L P).
+        """
+        showReport(text, title: "Guia do Céu na Terra")
     }
 
     // MARK: - Memória dos SoundFonts
@@ -559,6 +1162,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         velocityLabel.stringValue = "\(value)"
     }
 
+    /// Antes de testar: a camada precisa estar carregada, com volume e sem ser silenciada por solo/mute.
+    private func testPreflight(_ index: Int) -> Bool {
+        let layer = state.layers[index]
+        guard audio.hasSound(layer: index) else {
+            setStatus("A camada \(index + 1) ainda está carregando ou não tem som. Espere aparecer \"pronta\" na barra de baixo.")
+            return false
+        }
+        guard layer.volume > 0.05 else {
+            setStatus("O fader da camada \(index + 1) está em zero. Suba o volume dela para testar.")
+            return false
+        }
+        let otherSolo = state.layers.enumerated().contains { $0.offset != index && $0.element.soloed }
+        if otherSolo && !layer.soloed {
+            setStatus("Há outra camada com SOLO ligado, o que silencia esta. Desligue o S e repita.")
+            return false
+        }
+        return true
+    }
+
     // MARK: - Teste do EQ (diagnóstico)
 
     private func runEQTest() {
@@ -577,6 +1199,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             setStatus("O volume master está zerado. Aumente-o para testar o EQ.")
             return
         }
+        guard testPreflight(index) else { return }
         try? audio.start()
         testRunning = true
         keyboard.releaseAll()
@@ -625,6 +1248,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             setStatus("O volume master está zerado. Aumente-o para testar a afinação.")
             return
         }
+        guard testPreflight(index) else { return }
         try? audio.start()
         testRunning = true
         keyboard.releaseAll()
@@ -756,11 +1380,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             guard let self = self else { return }
             let cc = Int(controller)
 
+            // 0) Aprendendo qual controle é o pedal de sustain
+            if self.pedalLearning {
+                DispatchQueue.main.async { self.pedalLearned(controller: cc) }
+                return
+            }
+
             // 1) Modo MIDI Learn: o próximo CC vira o mapeamento do controle armado.
             if self.mapStore.isLearning {
                 DispatchQueue.main.async { self.learnReceived(channel: channel, controller: cc) }
                 return
             }
+            // 1b) Pedal de sustain: o app controla o sustain (vale para as 8 camadas ao mesmo tempo)
+            if cc == self.pedalConfig.controller {
+                var down = value >= 64
+                if self.pedalConfig.inverted { down = !down }
+                self.audio.setSustain(down)
+                DispatchQueue.main.async { self.pedalStateChanged(down) }
+                return
+            }
+
             // 2) CC mapeado: move o fader/knob/botão da tela.
             if let target = self.mapStore.target(channel: channel, controller: cc) {
                 let normalized = Double(value) / 127.0
@@ -773,6 +1412,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         midi.onPitchBend = { [weak self] channel, value in
             self?.audio.pitchBend(channel: channel, value: value)
+        }
+        midi.onMessage = { [weak self] text in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.lastMidiMessage = text
+                self.midiLabel.toolTip = "Última mensagem MIDI: " + text
+                if self.pedalController?.window?.isVisible == true { self.refreshPedalWindow() }
+            }
         }
         midi.onDevicesChanged = { [weak self] names in
             DispatchQueue.main.async {
@@ -804,6 +1451,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         monitor.start()
 
+        if let last = UserDefaults.standard.string(forKey: "set.last"), let saved = SetStore.load(last) {
+            currentSet = saved
+        }
+        updateStageSetInfo()
+        startMeterTimer()
+
         updateMemoryButtons()
         if let last = PerformanceStore.load(key: "session.last") {
             applyState(last)
@@ -822,7 +1475,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func refreshLearnVisuals() {
-        for strip in strips {
+        for strip in layerUIs {
             strip.applyLearnStates { target in self.learnState(for: target) }
         }
         masterFader.learnState = learnState(for: .masterVolume)
@@ -834,6 +1487,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func setLearnMode(_ on: Bool) {
         learnMode = on
+        stageLearnButton?.isOn = on
         mapStore.isLearning = on
         armedTarget = nil
         refreshLearnVisuals()
@@ -887,24 +1541,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             guard i >= 0, i < layerCount else { return }
             state.layers[i].volume = v
             audio.setVolume(Float(v), layer: i)
-            strips[i].update(from: state.layers[i])
+            layerUIs[i].update(from: state.layers[i])
         case .pan(let i):
             guard i >= 0, i < layerCount else { return }
             state.layers[i].pan = v * 2 - 1
             audio.setPan(Float(v * 2 - 1), layer: i)
-            strips[i].update(from: state.layers[i])
+            layerUIs[i].update(from: state.layers[i])
         case .reverb(let i):
             guard i >= 0, i < layerCount else { return }
             state.layers[i].reverb = v
             audio.setReverb(Float(v), layer: i)
-            strips[i].update(from: state.layers[i])
+            layerUIs[i].update(from: state.layers[i])
         case .mute(let i):
             guard i >= 0, i < layerCount else { return }
             if risingEdge(target, v) {
                 let on = !state.layers[i].muted
                 state.layers[i].muted = on
                 audio.setMute(on, layer: i)
-                strips[i].update(from: state.layers[i])
+                layerUIs[i].update(from: state.layers[i])
             }
         case .solo(let i):
             guard i >= 0, i < layerCount else { return }
@@ -912,7 +1566,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 let on = !state.layers[i].soloed
                 state.layers[i].soloed = on
                 audio.setSolo(on, layer: i)
-                strips[i].update(from: state.layers[i])
+                layerUIs[i].update(from: state.layers[i])
             }
         case .masterVolume:
             state.masterVolume = v
@@ -927,6 +1581,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         case .sound(let raw):
             guard let param = SoundParam(rawValue: raw) else { return }
             setSoundParam(param, value: v, applyToAll: linkAllButton.isOn)
+        case .macro(let i):
+            guard i >= 0, i < layerCount else { return }
+            macroChanged(i, v)
         }
     }
 
@@ -955,7 +1612,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         for index in 0..<layerCount {
             pushLayerToEngine(index)
-            strips[index].update(from: state.layers[index])
+            layerUIs[index].update(from: state.layers[index])
             loadSoundIfNeeded(index)
         }
         masterFader.value = state.masterVolume
@@ -963,6 +1620,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         audio.setMasterVolume(Float(state.masterVolume))
         audio.setMasterGain(Float(state.masterGainDB))
         updateMasterLabels()
+        globalSemitones = state.globalTranspose ?? 0
+        globalOctaves = state.globalOctave ?? 0
+        audio.setGlobalTranspose(globalSemitones + 12 * globalOctaves)
+        stageView?.setTranspose(globalSemitones, octave: globalOctaves)
         refreshDetail()
     }
 
@@ -976,6 +1637,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         audio.setSolo(layer.soloed, layer: index)
         audio.setReverbType(layer.reverbType ?? 4, layer: index)
         pushSoundParams(index)
+        pushExtras(index)
     }
 
     // MARK: - Memórias 1–4
@@ -1030,7 +1692,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             layer.soloed = false
             state.layers[i] = layer
             pushLayerToEngine(i)
-            strips[i].update(from: layer)
+            layerUIs[i].update(from: layer)
             loadSoundIfNeeded(i)
         }
         refreshDetail()
@@ -1042,7 +1704,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func selectLayer(_ index: Int) {
         guard index != selected, index >= 0, index < layerCount else { return }
         selected = index
-        for (offset, strip) in strips.enumerated() {
+        for (offset, strip) in layerUIs.enumerated() {
             strip.isSelected = (offset == index)
         }
         refreshDetail()
@@ -1071,6 +1733,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let pitchOffset = MainWindowController.pitchValues.firstIndex(of: layer.pitchShift) ?? 2
         pitchPopup.selectItem(at: pitchOffset)
         refreshSoundKnobs()
+        editorController?.refresh()
     }
 
     private func transposeText(_ value: Int) -> String {
@@ -1108,7 +1771,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         state.layers[selected].bank = preset.bank
         state.layers[selected].program = preset.program
         state.layers[selected].presetName = preset.name
-        strips[selected].update(from: state.layers[selected])
+        layerUIs[selected].update(from: state.layers[selected])
         loadSoundIfNeeded(selected)
     }
 
@@ -1250,7 +1913,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         state.layers[index].program = preset.program
         state.layers[index].presetName = preset.name
         loadedKeys[index] = ""   // força o carregamento
-        strips[index].update(from: state.layers[index])
+        layerUIs[index].update(from: state.layers[index])
         if index == selected { refreshDetail() }
         loadSoundIfNeeded(index)
     }
@@ -1324,4 +1987,41 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             alert.runModal()
         }
     }
+}
+
+
+/// Guarda a ação de um item de menu.
+final class MenuAction: NSObject {
+    let run: () -> Void
+
+    init(_ run: @escaping () -> Void) {
+        self.run = run
+    }
+}
+
+// MARK: - O editor de timbre pede estas coisas à janela principal
+
+extension MainWindowController: TimbreEditorHost {
+    func editorLayer(_ index: Int) -> LayerState {
+        guard index >= 0, index < state.layers.count else { return LayerState() }
+        return state.layers[index]
+    }
+
+    func editorChange(_ index: Int, _ change: (inout LayerState) -> Void) {
+        guard index >= 0, index < layerCount else { return }
+        change(&state.layers[index])
+        pushLayerToEngine(index)
+        layerUIs[index].update(from: state.layers[index])
+        if index == selected { refreshSoundKnobs() }
+    }
+
+    func editorSelectLayer(_ index: Int) {
+        selectLayer(index)
+    }
+
+    func editorGeneralPanel() -> NSView {
+        return detailPanelView ?? NSView()
+    }
+
+    func editorClosed() {}
 }

@@ -1,5 +1,36 @@
 import Foundation
 
+/// Uma banda do EQ paramétrico de 8 bandas do editor de timbre.
+struct EQBandState: Codable, Equatable {
+    var enabled: Bool = true
+    var type: Int = 0            // 0 sino · 1 prateleira grave · 2 prateleira aguda · 3 passa-altas · 4 notch
+    var frequency: Double = 1000 // Hz
+    var gain: Double = 0         // dB (−12...+12)
+    var q: Double = 1.0
+
+    static let defaultFrequencies: [Double] = [60, 120, 250, 500, 1000, 2000, 4000, 20000]
+
+    static func defaults() -> [EQBandState] {
+        return defaultFrequencies.map { EQBandState(enabled: true, type: 0, frequency: $0, gain: 0, q: 1.0) }
+    }
+}
+
+/// Parâmetros extras de uma camada (editor de timbre). Tudo opcional: arquivos salvos antes continuam abrindo.
+struct LayerExtra: Codable {
+    var eqBands: [EQBandState]? = nil
+    var macroParam: Int? = nil           // qual parâmetro o knob da tela principal controla
+    var values: [String: Double]? = nil  // envelope, compressor e efeitos (valores de 0 a 1; "on" = 0/1)
+
+    static let defaults: [String: Double] = [
+        "attack": 0, "decay": 0.43,
+        "comp.on": 0, "comp.threshold": 0.5, "comp.headroom": 0.3, "comp.attack": 0.1, "comp.release": 0.1, "comp.gain": 0.5,
+        "delay.on": 0, "delay.time": 0.3, "delay.feedback": 0.35, "delay.mix": 0.3,
+        "drive.on": 0, "drive.amount": 0.4, "drive.mix": 0.5,
+        "trem.on": 0, "trem.rate": 0.3, "trem.depth": 0.5,
+        "pan.on": 0, "pan.rate": 0.2, "pan.depth": 0.5
+    ]
+}
+
 /// Estado de uma camada (um "canal" do mixer).
 struct LayerState: Codable {
     var sf2Path: String? = nil
@@ -27,13 +58,14 @@ struct LayerState: Codable {
     var eqLow: Double = 0.5
     var eqMid: Double = 0.5
     var eqHigh: Double = 0.5
+    var extra = LayerExtra()
 
     init() {}
 
     enum CodingKeys: String, CodingKey {
         case sf2Path, bank, program, presetName, volume, pan, muted, soloed
         case lowNote, highNote, channel, transpose, pitchShift, reverbType, title
-        case cutoff, release, compressor, reverb, sustain, eqLow, eqMid, eqHigh
+        case cutoff, release, compressor, reverb, sustain, eqLow, eqMid, eqHigh, extra
     }
 
     // Leitura tolerante: sessões salvas por versões antigas continuam funcionando.
@@ -62,6 +94,7 @@ struct LayerState: Codable {
         eqLow = try c.decodeIfPresent(Double.self, forKey: .eqLow) ?? 0.5
         eqMid = try c.decodeIfPresent(Double.self, forKey: .eqMid) ?? 0.5
         eqHigh = try c.decodeIfPresent(Double.self, forKey: .eqHigh) ?? 0.5
+        extra = try c.decodeIfPresent(LayerExtra.self, forKey: .extra) ?? LayerExtra()
     }
 
     func value(_ param: SoundParam) -> Double {
@@ -97,6 +130,8 @@ struct PerformanceState: Codable {
     var layers: [LayerState]
     var masterVolume: Double = 0.8
     var masterGainDB: Double = 0   // 0...9 dB
+    var globalTranspose: Int? = nil   // semitons (tela principal)
+    var globalOctave: Int? = nil      // oitavas (tela principal)
 
     static func empty(layerCount: Int) -> PerformanceState {
         return PerformanceState(layers: Array(repeating: LayerState(), count: layerCount))
@@ -113,5 +148,33 @@ enum PerformanceStore {
     static func load(key: String) -> PerformanceState? {
         guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
         return try? JSONDecoder().decode(PerformanceState.self, from: data)
+    }
+}
+
+// MARK: - Acesso prático aos extras da camada
+
+extension LayerState {
+    var eqBandList: [EQBandState] {
+        get {
+            let list = extra.eqBands ?? []
+            return list.count == 8 ? list : EQBandState.defaults()
+        }
+        set { extra.eqBands = newValue }
+    }
+
+    /// Valor (0 a 1) de um parâmetro do envelope/compressor/efeitos.
+    func fx(_ key: String) -> Double {
+        return extra.values?[key] ?? (LayerExtra.defaults[key] ?? 0)
+    }
+
+    mutating func setFX(_ key: String, _ value: Double) {
+        var dictionary = extra.values ?? [:]
+        dictionary[key] = value
+        extra.values = dictionary
+    }
+
+    /// Parâmetro que o knob da tela principal controla (padrão: o da posição da camada).
+    func macroParam(forLayer index: Int) -> SoundParam {
+        return SoundParam(rawValue: extra.macroParam ?? index) ?? .cutoff
     }
 }

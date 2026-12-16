@@ -84,7 +84,8 @@ struct EQTestCase {
 
 struct EQTestResult {
     let testCase: EQTestCase
-    let bandsDB: [Double]?    // nil = sem sinal
+    let bandsDB: [Double]?    // nil = captura curta demais
+    let rms: Double           // volume medido na captura (0 = silêncio total)
 }
 
 /// Toca a mesma nota várias vezes com o EQ em posições diferentes e mede o que mudou no áudio de saída.
@@ -137,8 +138,9 @@ final class EQTestRunner {
                     DispatchQueue.global(qos: .userInitiated).async {
                         let bands = SpectrumAnalyzer.bandLevelsDB(samples: capture.samples,
                                                                   sampleRate: capture.sampleRate)
+                        let level = PitchDetector.rms(capture.samples)
                         DispatchQueue.main.async {
-                            self.results.append(EQTestResult(testCase: testCase, bandsDB: bands))
+                            self.results.append(EQTestResult(testCase: testCase, bandsDB: bands, rms: level))
                             self.position += 1
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.next() }
                         }
@@ -175,8 +177,17 @@ enum EQTestReport {
         lines.append("Valores = variação em dB em relação ao caso Neutro")
         lines.append("")
 
-        guard let neutral = results.first?.bandsDB else {
-            lines.append("Sem sinal na captura do caso Neutro. Aumente o volume, desligue o Mute e repita.")
+        let neutralRMS = results.first?.rms ?? 0
+        guard let neutral = results.first?.bandsDB, neutralRMS >= 0.0005 else {
+            lines.append(String(format: "SEM SOM NA CAPTURA: a nota de teste saiu em silêncio (volume medido %.5f).", neutralRMS))
+            lines.append("Isso NÃO significa que o EQ funciona nem que falha: nenhum controle pôde ser medido.")
+            lines.append("")
+            lines.append("Confira, nesta ordem:")
+            lines.append("  1. A camada terminou de carregar? A barra de baixo deve mostrar \"Camada N pronta\".")
+            lines.append("  2. O fader da camada está acima de zero e o botão M (mute) está desligado?")
+            lines.append("  3. Há outra camada com S (solo) ligado? O solo silencia as demais.")
+            lines.append("  4. O volume master está acima de zero?")
+            lines.append("  5. Você OUVIU as notas tocando durante o teste? Se ouviu e a captura veio vazia, o defeito é da captura (me avise).")
             return lines.joined(separator: "\n")
         }
         lines.append("Nível do Neutro (dB): " + neutral.map { String(format: "%5.1f", $0) }.joined(separator: " "))
@@ -205,9 +216,11 @@ enum EQTestReport {
         }
 
         var failures = 0
+        var inconclusive = 0
         func verdict(_ title: String, _ value: Double?, _ expectation: String, _ passes: (Double) -> Bool) {
             guard let value = value else {
-                lines.append("  \(title): inconclusivo (a nota de teste quase não tem energia nessas frequências)")
+                inconclusive += 1
+                lines.append("  \(title): inconclusivo (a nota de teste tem pouca energia nessas frequências)")
                 return
             }
             let ok = passes(value)
@@ -226,10 +239,15 @@ enum EQTestReport {
 
         lines.append("")
         lines.append("CONCLUSÃO AUTOMÁTICA")
-        if failures == 0 {
-            lines.append("Os controles testados (Low, Mid, High e Cutoff) alteraram o áudio como esperado.")
+        let total = 8
+        if inconclusive == total {
+            lines.append("TESTE INCONCLUSIVO: nenhum controle pôde ser medido. Tente outra camada ou outro som e repita. Envie este relatório completo.")
+        } else if failures > 0 {
+            lines.append("\(failures) controle(s) NÃO alteraram o áudio como esperado (e \(inconclusive) ficaram inconclusivos). Envie este relatório completo.")
+        } else if inconclusive > 0 {
+            lines.append("Os controles medidos alteraram o áudio como esperado, mas \(inconclusive) ficaram inconclusivos. Envie este relatório completo.")
         } else {
-            lines.append("\(failures) controle(s) não alteraram o áudio como esperado. Envie este relatório completo.")
+            lines.append("Os controles testados (Low, Mid, High e Cutoff) alteraram o áudio como esperado.")
         }
         lines.append("Obs.: Release, Sustain, Compressor e Reverb não entram neste teste.")
         return lines.joined(separator: "\n")

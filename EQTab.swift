@@ -415,7 +415,7 @@ final class EQTabView: EditorTabBase {
     // MARK: - Atualização
 
     override func reload() {
-        let state = layer
+        let state = current
         let list = state.eqBandList
         let band = list[selectedBand]
 
